@@ -55,37 +55,86 @@ class TestParityAndPresetIsolation(unittest.TestCase):
             "tax_rate",
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            for preset in ("cand1", "cand2"):
-                bt = Backtester(preset=preset)
-                mon = _make_monitor(tmp, preset=preset, mode="mock")
-                for attr in shared_attrs:
-                    self.assertEqual(
-                        getattr(bt, attr),
-                        getattr(mon, attr),
-                        f"Mismatch on {attr} for preset={preset}",
-                    )
+            for preset in ("cand0", "cand1", "cand2"):
+                for pv in (50.0, 10.0):
+                    contract = "TMFR1" if pv == 10.0 else "MXFR1"
+                    bt = Backtester(preset=preset, point_value=pv)
+                    mon = _make_monitor(tmp, preset=preset, mode="mock", contract_code=contract)
+                    for attr in shared_attrs:
+                        self.assertEqual(
+                            getattr(bt, attr),
+                            getattr(mon, attr),
+                            f"Mismatch on {attr} for preset={preset}, contract={contract}",
+                        )
 
     def test_preset_isolated_balance_files_and_micro_contract_pnl(self):
         with patch.object(LiveMonitor, "_init_history", return_value=None), patch.object(
             LiveMonitor, "_init_balance_file", return_value=None
         ):
-            m1 = LiveMonitor(preset="cand1", mode="shioaji")
-            m2 = LiveMonitor(preset="cand2", mode="shioaji")
-            m_tmf = LiveMonitor(preset="cand1", mode="shioaji", contract_code="TMFR1")
+            m0 = LiveMonitor(preset="cand0", mode="shioaji", contract_code="MXFR1")
+            m1 = LiveMonitor(preset="cand1", mode="shioaji", contract_code="MXFR1")
+            m2 = LiveMonitor(preset="cand2", mode="shioaji", contract_code="TMFR1")
 
-        self.assertTrue(m1.balance_file.endswith("balance_shioaji_cand1.json"))
-        self.assertTrue(m2.balance_file.endswith("balance_shioaji_cand2.json"))
-        self.assertNotEqual(m1.balance_file, m2.balance_file)
-        self.assertEqual(m_tmf.point_value, 10.0)
+        self.assertTrue(m0.balance_file.endswith("balance_shioaji_cand0_mxfr1.json"))
+        self.assertTrue(m1.balance_file.endswith("balance_shioaji_cand1_mxfr1.json"))
+        self.assertTrue(m2.balance_file.endswith("balance_shioaji_cand2_tmfr1.json"))
+        self.assertTrue(m0._get_rolling_cache_path().endswith("shioaji_MXFR1_cand0_latest.csv"))
+        self.assertTrue(m2._get_rolling_cache_path().endswith("shioaji_TMFR1_cand2_latest.csv"))
+        self.assertEqual(len({m0.balance_file, m1.balance_file, m2.balance_file}), 3)
+        self.assertEqual(m2.point_value, 10.0)
+        self.assertEqual(m2.commission, 10.0)
 
         with tempfile.TemporaryDirectory() as tmp:
-            mon_tmf = _make_monitor(tmp, preset="cand1", mode="shioaji", contract_code="TMFR1")
+            mon_tmf = _make_monitor(tmp, preset="cand2", mode="shioaji", contract_code="TMFR1")
             mon_tmf.api = MagicMock()
             mon_tmf.contract = SimpleNamespace(code="TMFR1", name="微台近月")
-            # 2 lots TMF (+100 pts * 10 NTD * 2 = 2000), comm 20*2*2=80, tax round(30000*10*2*2e-5)=12 + round(30100*10*2*2e-5)=12 -> 1896
+            # 2 lots TMF (+100 pts * 10 NTD * 2 = 2000), comm 10*2*2=40, tax round(30000*10*2*2e-5)=12 + round(30100*10*2*2e-5)=12 -> 1936
             pts, pnl = mon_tmf._calc_pnl(30000.0, 30100.0, "LONG", 2)
             self.assertEqual(pts, 100.0)
-            self.assertEqual(pnl, 1896.0)
+            self.assertEqual(pnl, 1936.0)
+
+    def test_cross_contract_order_and_deal_callbacks_are_isolated(self):
+        import shioaji as sj
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mon_mxf = _make_monitor(tmp, preset="cand0", mode="shioaji", contract_code="MXFR1")
+            mon_mxf.contract = SimpleNamespace(code="MXFI6", name="小台近月")
+            mon_mxf.pending_entry_order = {
+                "direction": "LONG",
+                "entry_price": 30000.0,
+                "sl": 29900.0,
+                "sl2": 29890.0,
+                "tp1": 30200.0,
+                "tp2": 30300.0,
+                "lots": 2,
+                "signal_level": 2,
+                "ordno": "mxf_ord_1",
+            }
+            # Cross-contract TMF FuturesDeal and Failed FuturesOrder MUST be ignored by MXF instance
+            mon_mxf._on_order_callback(
+                sj.OrderState.FuturesDeal,
+                {"action": "Buy", "code": "TMFI6", "price": 30010.0, "quantity": 2, "ordno": "tmf_ord_9"},
+            )
+            mon_mxf._on_order_callback(
+                sj.OrderState.FuturesOrder,
+                {
+                    "contract": {"code": "TMFI6"},
+                    "status": {"status": "Failed"},
+                    "order": {"id": "tmf_ord_9", "action": "Buy"},
+                    "operation": {"op_code": "88", "op_msg": "other contract error"},
+                },
+            )
+            self.assertIsNotNone(mon_mxf.pending_entry_order)
+            self.assertIsNone(mon_mxf.active_position)
+
+            # Matching MXFI6 FuturesDeal activates MXF position cleanly
+            mon_mxf._on_order_callback(
+                sj.OrderState.FuturesDeal,
+                {"action": "Buy", "code": "MXFI6", "price": 30000.0, "quantity": 2, "ordno": "mxf_ord_1"},
+            )
+            self.assertIsNone(mon_mxf.pending_entry_order)
+            self.assertIsNotNone(mon_mxf.active_position)
+            self.assertEqual(mon_mxf.active_position["entry_filled_lots"], 2)
 
 
 class TestAntiRepaintingCadenceAndSignalParity(unittest.TestCase):

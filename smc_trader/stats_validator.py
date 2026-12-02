@@ -182,6 +182,8 @@ class StatsValidator:
             "pullback_buffer_atr_mult": pcfg["htf_buffer_atr_mult"],
             "htf_buffer_min_pct": pcfg["htf_buffer_min_pct"],
             "htf_buffer_max_pct": pcfg["htf_buffer_max_pct"],
+            "pullback_buffer_min": pcfg["htf_buffer_min_pts"],
+            "pullback_buffer_max": pcfg["htf_buffer_max_pts"],
             "cisd_time_filter": pcfg["cisd_time_filter"],
         }
         if detector_kwargs:

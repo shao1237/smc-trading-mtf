@@ -33,6 +33,7 @@ from smc_trader.config import (
     TELEGRAM_SETTLEMENT_CHAT_ID,
     TELEGRAM_SIGNAL_CHAT_ID,
     get_preset_config,
+    resolve_commission_for_contract,
     resolve_point_value_for_contract,
 )
 from smc_trader.data_provider import (
@@ -101,6 +102,7 @@ class LiveMonitor:
         balance_file: Optional[str] = None,
         rolling_cache_file: Optional[str] = None,
         tick_exit_enabled: bool = True,
+        commission: Optional[float] = None,
     ):
         pcfg = get_preset_config(
             preset,
@@ -172,7 +174,11 @@ class LiveMonitor:
         self.contract_code = str(raw_code).strip().upper()
         self.point_value = resolve_point_value_for_contract(self.contract_code)
         self.slippage = float(getattr(_cfg, "SLIPPAGE_POINTS", SLIPPAGE_POINTS))
-        self.commission = float(getattr(_cfg, "COMMISSION_FEE", COMMISSION_FEE))
+        self.commission = (
+            float(commission)
+            if commission is not None
+            else float(resolve_commission_for_contract(self.contract_code))
+        )
         self.tax_rate = float(getattr(_cfg, "FUTURES_TAX_RATE", FUTURES_TAX_RATE))
 
         self.detector = SMCDetector(
@@ -210,12 +216,13 @@ class LiveMonitor:
             self.balance_file = balance_file
         else:
             mode_tag = "shioaji" if self.mode == "shioaji" else "mock"
+            contract_tag = self.contract_code.lower()
             self.balance_file = os.path.abspath(
                 os.path.join(
                     os.path.dirname(__file__),
                     "..",
                     "data",
-                    f"balance_{mode_tag}_{self.preset}.json",
+                    f"balance_{mode_tag}_{self.preset}_{contract_tag}.json",
                 )
             )
         self.rolling_cache_file = rolling_cache_file
@@ -312,11 +319,43 @@ class LiveMonitor:
                 raise ValueError(f"合約解析違規回傳大台 {code}，已拒絕下單")
         return contract
 
+    def _target_contract_prefixes(self) -> Tuple[str, ...]:
+        """回傳本實例專屬之期貨商品前綴，確保同帳號雙開 MXF 與 TMF 時回報與對帳完全隔離。"""
+        if self.contract_code.startswith("TMF"):
+            prefixes: Tuple[str, ...] = ("TMF",)
+        else:
+            prefixes = ("MXF", "MTX")
+        if self.contract is not None:
+            c_code = str(getattr(self.contract, "code", "")).upper()
+            if c_code[:3] in ("MXF", "MTX", "TMF"):
+                prefixes = tuple(dict.fromkeys((c_code[:3], *prefixes)))
+        return prefixes
+
+    @staticmethod
+    def _extract_msg_contract_code(msg: Dict[str, Any]) -> str:
+        """從 Shioaji FuturesOrder / FuturesDeal 回報字典取出商品代碼（若測試模擬未提供則回傳空字串）。"""
+        if not isinstance(msg, dict):
+            return ""
+        c_part = msg.get("contract")
+        if isinstance(c_part, dict) and c_part.get("code"):
+            return str(c_part["code"]).strip().upper()
+        for k in ("full_code", "code"):
+            if msg.get(k):
+                return str(msg[k]).strip().upper()
+        return ""
+
+    def _is_msg_for_this_contract(self, msg: Dict[str, Any]) -> bool:
+        """檢查委託／成交回報是否屬於本實例監控的商品代碼；未帶代碼的模擬字典預設放行。"""
+        msg_code = self._extract_msg_contract_code(msg)
+        if not msg_code:
+            return True
+        return msg_code.startswith(self._target_contract_prefixes())
+
     def _get_rolling_cache_path(self) -> str:
         if self.rolling_cache_file is not None:
             return self.rolling_cache_file
         from smc_trader.config import DATA_CACHE_DIR
-        return os.path.join(DATA_CACHE_DIR, f"shioaji_{self.contract_code}_latest.csv")
+        return os.path.join(DATA_CACHE_DIR, f"shioaji_{self.contract_code}_{self.preset}_latest.csv")
 
     def _init_history(self):
         logger.info(
@@ -325,12 +364,15 @@ class LiveMonitor:
         from smc_trader.config import DATA_CACHE_DIR
 
         rolling_cache = self._get_rolling_cache_path()
+        contract_latest = os.path.join(DATA_CACHE_DIR, f"shioaji_{self.contract_code}_latest.csv")
         legacy_latest = os.path.join(DATA_CACHE_DIR, "shioaji_TXFR1_latest.csv")
 
         latest_cache = None
         if self.mode == "shioaji":
             if os.path.exists(rolling_cache):
                 latest_cache = rolling_cache
+            elif os.path.exists(contract_latest):
+                latest_cache = contract_latest
             elif os.path.exists(legacy_latest):
                 latest_cache = legacy_latest
             else:
@@ -343,6 +385,8 @@ class LiveMonitor:
         else:
             if os.path.exists(rolling_cache):
                 latest_cache = rolling_cache
+            elif os.path.exists(contract_latest):
+                latest_cache = contract_latest
             elif os.path.exists(legacy_latest):
                 latest_cache = legacy_latest
 
@@ -486,8 +530,22 @@ class LiveMonitor:
             snapshot = list(self.history_1m[-MAX_HISTORY_BARS:])
         try:
             cache_file = self._get_rolling_cache_path()
-            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-            pd.DataFrame(snapshot).to_csv(cache_file, index=False)
+            parent = os.path.dirname(os.path.abspath(cache_file))
+            os.makedirs(parent, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".cache_", suffix=".tmp", dir=parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                    pd.DataFrame(snapshot).to_csv(f, index=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, cache_file)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
             logger.info(f"💾 已將最新歷史資料（共 {len(snapshot)} 根）寫回滾動快取：{cache_file}")
         except Exception as e:
             logger.warning(f"寫回滾動快取失敗：{e}")
@@ -542,14 +600,7 @@ class LiveMonitor:
                 logger.warning(f"查詢 Shioaji 真實部位失敗，略過對帳: {e}")
                 return
 
-            if self.contract_code.startswith("TMF"):
-                target_prefixes: Tuple[str, ...] = ("TMF",)
-            else:
-                target_prefixes = ("MXF", "MTX")
-            if contract is not None:
-                c_code = str(getattr(contract, "code", "")).upper()
-                if c_code[:3] in ("MXF", "MTX", "TMF"):
-                    target_prefixes = tuple(dict.fromkeys((c_code[:3], *target_prefixes)))
+            target_prefixes = self._target_contract_prefixes()
 
             long_qty = 0
             long_val = 0.0
@@ -837,6 +888,8 @@ class LiveMonitor:
                     last_closed_notice_time = current_ts
 
     def _handle_order_status_event(self, msg: Dict[str, Any]) -> None:
+        if not self._is_msg_for_this_contract(msg):
+            return
         rejected, err_detail = self._is_order_rejected_or_cancelled(msg)
         if not rejected:
             return
@@ -956,6 +1009,8 @@ class LiveMonitor:
 
                 futures_deal = getattr(os_cls, "FuturesDeal", None)
                 if stat == futures_deal or getattr(stat, "name", "") == "FuturesDeal":
+                    if not self._is_msg_for_this_contract(msg):
+                        return
                     action = self._normalize_action(msg.get("action"))
                     price = float(msg.get("price"))
                     fill_qty = int(msg.get("quantity"))
@@ -1648,8 +1703,9 @@ class LiveMonitor:
                 else f"{'空單限價賣' if self.entry_mode == 'limit' else '空單市價賣'}"
             )
 
+            contract_label = getattr(self.contract, "code", None) or self.contract_code
             pure_signal_text = (
-                f"[{self.preset.upper()} | {self.htf_minutes}M/{self.ltf_minutes}M]\n"
+                f"[{self.preset.upper()} | {contract_label} | {self.htf_minutes}M/{self.ltf_minutes}M]\n"
                 f"觸發時間：{dt_str}\n"
                 f"最新價格：{p_int}\n"
                 f"大結構趨勢 ({self.htf_minutes}M)：{trend_htf}\n"

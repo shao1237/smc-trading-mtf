@@ -40,6 +40,15 @@ def make_signal_df():
 
 class TestMTFBacktester(unittest.TestCase):
     def test_cand1_vs_cand2_defaults_and_switching(self):
+        bt0 = Backtester(preset="cand0")
+        self.assertEqual(bt0.preset, "cand0")
+        self.assertEqual((bt0.htf_minutes, bt0.ltf_minutes), (5, 1))
+        self.assertTrue(bt0.time_filter)
+        self.assertEqual(bt0.entry_mode, "limit")
+        self.assertEqual(bt0.min_signal_level, 2)
+        self.assertEqual((bt0.sl_scale_mode, bt0.min_sl_points, bt0.max_sl_points), ("points", 20.0, 110.0))
+        self.assertEqual((bt0.tp_mode, bt0.default_rr), ("single", 3.0))
+
         bt1 = Backtester()  # default cand1
         self.assertEqual(bt1.preset, "cand1")
         self.assertEqual((bt1.htf_minutes, bt1.ltf_minutes), (30, 5))
@@ -90,6 +99,10 @@ class TestMTFBacktester(unittest.TestCase):
         wfa = sv.run_walk_forward(df_1m, num_folds=2, backtester_kwargs={"preset": "cand1"})
         self.assertIn("folds", wfa)
         self.assertGreater(len(wfa["folds"]), 0)
+
+        wfa0 = sv.run_walk_forward(df_1m, num_folds=2, backtester_kwargs={"preset": "cand0"})
+        self.assertIn("folds", wfa0)
+        self.assertGreater(len(wfa0["folds"]), 0)
 
         bt = Backtester(preset="cand2")
         tr, _ = bt.run(make_signal_df())

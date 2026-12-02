@@ -11,6 +11,7 @@ from smc_trader.config import (
     SHIOAJI_SECRET_KEY,
     SHIOAJI_SIMULATION,
     get_preset_config,
+    resolve_commission_for_contract,
     resolve_point_value_for_contract,
 )
 from smc_trader.data_provider import (
@@ -25,12 +26,12 @@ from smc_trader.stats_validator import StatsValidator
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SMC MTF (30M/5M 全天 24H 市價單) 自動化回測系統")
+    parser = argparse.ArgumentParser(description="SMC 統一多週期 (cand0 5M/1M 早盤 ＋ cand1/cand2 30M/5M 全天) 自動化回測系統")
     parser.add_argument(
         "--preset",
         type=str,
         default=DEFAULT_PRESET,
-        help="策略模式切換: cand1 (30M/5M 單段 3.0R，預設) 或 cand2 (30M/5M 兩段 2.0R/4.8R)",
+        help="策略模式切換: cand0 (舊版 5M/1M 早盤限價)、cand1 (30M/5M 單段 3.0R，預設) 或 cand2 (30M/5M 兩段 2.0R/4.8R)",
     )
     parser.add_argument(
         "--csv",
@@ -96,17 +97,26 @@ def main():
         atr_mult=args.atr_mult,
     )
     point_value = resolve_point_value_for_contract(args.contract)
+    commission = resolve_commission_for_contract(args.contract)
+    sl_desc = (
+        f"pct {pcfg['min_sl_pct']*100:.2f}%~{pcfg['max_sl_pct']*100:.2f}%"
+        if pcfg["sl_scale_mode"] == "pct"
+        else f"points {pcfg['min_sl_points']:.0f}~{pcfg['max_sl_points']:.0f}pt"
+    )
 
     print("=" * 70)
-    print("       SMC + SNR 多週期全天 24H 市價單自動化回測系統 (MTF)       ")
+    print("       SMC + SNR 統一多週期自動化回測系統 (cand0 / cand1 / cand2)       ")
     print("=" * 70)
     print(f"生效 Preset : {pcfg['preset_name']} ({pcfg['label']})")
     print(f"結構週期    : {pcfg['htf_minutes']}M HTF / {pcfg['ltf_minutes']}M LTF (1M 逐棒撮合)")
     print(
-        f"進場與出場  : {pcfg['entry_mode']} | SL={pcfg['sl_mode']} ({pcfg['sl_scale_mode']} {pcfg['min_sl_pct']*100:.2f}%~{pcfg['max_sl_pct']*100:.2f}%) | "
+        f"進場與出場  : {pcfg['entry_mode']} | SL={pcfg['sl_mode']} ({sl_desc}) | "
         f"TP={pcfg['tp_mode']} (TP1={pcfg['tp1_rr']}R / RR={pcfg['default_rr']}R)"
     )
-    print(f"合約與口數  : {args.contract} ({point_value:.0f} NTD/點) × {pcfg['order_lots']} 口 | 路徑: {args.intrabar_path}")
+    print(
+        f"合約與口數  : {args.contract} ({point_value:.0f} NTD/點, 手續費 {commission:.0f} NTD/邊) "
+        f"× {pcfg['order_lots']} 口 | 路徑: {args.intrabar_path}"
+    )
     print("-" * 70)
 
     df_1m = None
@@ -179,8 +189,11 @@ def main():
 
     bt_kwargs = {
         "preset": pcfg["preset_name"],
+        "htf_minutes": htf_min,
+        "ltf_minutes": ltf_min,
         "initial_capital": INITIAL_CAPITAL,
         "point_value": point_value,
+        "commission": commission,
         "default_rr": pcfg["default_rr"],
         "tp1_rr": pcfg["tp1_rr"],
         "max_pending_bars": pcfg["max_pending_bars"],
@@ -232,6 +245,13 @@ def main():
                 "volume_ma_period": pcfg["volume_ma_period"],
                 "volume_mult": pcfg["volume_mult"],
                 "atr_mult": pcfg["atr_mult"],
+                "htf_buffer_scale_mode": pcfg["htf_buffer_scale_mode"],
+                "pullback_buffer_atr_mult": pcfg["htf_buffer_atr_mult"],
+                "htf_buffer_min_pct": pcfg["htf_buffer_min_pct"],
+                "htf_buffer_max_pct": pcfg["htf_buffer_max_pct"],
+                "pullback_buffer_min": pcfg["htf_buffer_min_pts"],
+                "pullback_buffer_max": pcfg["htf_buffer_max_pts"],
+                "cisd_time_filter": pcfg["cisd_time_filter"],
                 "skip_session_end": pcfg["skip_session_end"],
             },
         )

@@ -113,6 +113,44 @@ _BASE_MTF_24H_MARKET: Dict[str, Any] = {
 }
 
 STRATEGY_PRESETS: Dict[str, Dict[str, Any]] = {
+    "cand0": {
+        "preset_name": "cand0",
+        "label": "候選 0 (舊版早盤)：5M/1M 09:00-11:00 限價（2★+、固定 110 點止損、單段 3.0R）",
+        "htf_minutes": 5,
+        "ltf_minutes": 1,
+        "swing_window_htf": 5,
+        "swing_window_ltf": 3,
+        "volume_ma_period": VOLUME_MA_PERIOD,
+        "volume_mult": VOLUME_MULT,
+        "atr_period": ATR_PERIOD,
+        "atr_ma_period": ATR_MA_PERIOD,
+        "atr_mult": ATR_MULT,
+        "htf_buffer_scale_mode": "points",
+        "htf_buffer_atr_mult": 1.0,
+        "htf_buffer_min_pct": 0.0004,
+        "htf_buffer_max_pct": 0.0050,
+        "htf_buffer_min_pts": 10.0,
+        "htf_buffer_max_pts": 40.0,
+        "cisd_time_filter": True,
+        "skip_session_end": False,
+        "time_filter": True,
+        "entry_mode": "limit",
+        "min_signal_level": 2,
+        "sl_mode": "two_stage",
+        "sl_scale_mode": "points",
+        "min_sl_pct": 0.0015,
+        "max_sl_pct": 0.0080,
+        "min_sl_points": 20.0,
+        "max_sl_points": 110.0,
+        "max_pending_bars": 20,
+        "order_lots": 2,
+        "max_position_lots": 3,
+        "isq_mode": False,
+        "add_on_mode": False,
+        "tp_mode": "single",
+        "tp1_rr": 2.0,
+        "default_rr": 3.0,
+    },
     "cand1": {
         **_BASE_MTF_24H_MARKET,
         "preset_name": "cand1",
@@ -132,6 +170,10 @@ STRATEGY_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 PRESET_ALIASES: Dict[str, str] = {
+    "cand0": "cand0",
+    "0": "cand0",
+    "cand_9": "cand0",
+    "intraday_5m1m": "cand0",
     "cand1": "cand1",
     "1": "cand1",
     "single_3r": "cand1",
@@ -145,7 +187,9 @@ def normalize_preset_name(preset: str) -> str:
     key = (preset or DEFAULT_PRESET).strip().lower()
     if key not in PRESET_ALIASES:
         valid = ", ".join(sorted(STRATEGY_PRESETS.keys()))
-        raise ValueError(f"未知的策略 preset {preset!r}，可用選項：{valid}（或別名 single_3r / two_stage_48r）")
+        raise ValueError(
+            f"未知的策略 preset {preset!r}，可用選項：{valid}（或別名 intraday_5m1m / single_3r / two_stage_48r）"
+        )
     return PRESET_ALIASES[key]
 
 
@@ -156,6 +200,14 @@ def resolve_point_value_for_contract(contract_code: str) -> float:
     if code.startswith("TMF"):
         return MICRO_TX_POINT_VALUE
     return MINI_TX_POINT_VALUE
+
+
+def resolve_commission_for_contract(contract_code: str) -> float:
+    """依合約代碼回傳單邊預估手續費（微台 TMF 使用 MICRO_COMMISSION_FEE，小台 MXF 使用 COMMISSION_FEE）。"""
+    code = (contract_code or CONTRACT_CODE).strip().upper()
+    if code.startswith("TMF"):
+        return MICRO_COMMISSION_FEE
+    return COMMISSION_FEE
 
 
 def get_preset_config(preset: str = DEFAULT_PRESET, **overrides: Any) -> Dict[str, Any]:

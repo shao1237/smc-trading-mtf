@@ -15,6 +15,8 @@ from smc_trader.config import (
     INITIAL_CAPITAL,
     INTRADAY_EXIT_END,
     INTRADAY_EXIT_START,
+    MICRO_COMMISSION_FEE,
+    MICRO_TX_POINT_VALUE,
     SLIPPAGE_POINTS,
     get_preset_config,
 )
@@ -22,7 +24,7 @@ from smc_trader.risk import compute_sl_tp_levels
 
 
 class Backtester:
-    """1M OHLC 路徑撮合回測引擎（支援 cand1 / cand2 Preset 與無量綱百分比止損）。"""
+    """1M OHLC 路徑撮合回測引擎（支援 cand0 / cand1 / cand2 Preset 與百分比／固定點數止損）。"""
 
     def __init__(
         self,
@@ -30,7 +32,7 @@ class Backtester:
         initial_capital: float = INITIAL_CAPITAL,
         point_value: float = FUTURES_POINT_VALUE,
         slippage: float = SLIPPAGE_POINTS,
-        commission: float = COMMISSION_FEE,
+        commission: Optional[float] = None,
         default_rr: Optional[float] = None,
         max_pending_bars: Optional[int] = None,
         max_sl_points: Optional[float] = None,
@@ -52,6 +54,8 @@ class Backtester:
         max_position_lots: Optional[int] = None,
         intrabar_path: str = "ohlc",
         min_signal_level: Optional[int] = None,
+        htf_minutes: Optional[int] = None,
+        ltf_minutes: Optional[int] = None,
     ):
         if intrabar_path not in ("ohlc", "reverse_ohlc"):
             raise ValueError(
@@ -59,6 +63,8 @@ class Backtester:
             )
         pcfg = get_preset_config(
             preset,
+            htf_minutes=htf_minutes,
+            ltf_minutes=ltf_minutes,
             default_rr=default_rr,
             tp1_rr=tp1_rr,
             max_pending_bars=max_pending_bars,
@@ -86,7 +92,12 @@ class Backtester:
         self.initial_capital = float(initial_capital)
         self.point_value = float(point_value)
         self.slippage = float(slippage)
-        self.commission = float(commission)
+        if commission is not None:
+            self.commission = float(commission)
+        elif math.isclose(self.point_value, MICRO_TX_POINT_VALUE, abs_tol=1e-6):
+            self.commission = float(MICRO_COMMISSION_FEE)
+        else:
+            self.commission = float(COMMISSION_FEE)
         self.tax_rate = float(tax_rate)
 
         self.default_rr = float(pcfg["default_rr"])

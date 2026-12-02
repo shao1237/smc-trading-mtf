@@ -9,6 +9,7 @@ from smc_trader.config import (
     STRATEGY_PRESETS,
     get_preset_config,
     normalize_preset_name,
+    resolve_commission_for_contract,
     resolve_point_value_for_contract,
 )
 from smc_trader.data_provider import (
@@ -22,6 +23,9 @@ from smc_trader.smc_detector import SMCDetector
 
 class TestPresetsAndRiskScaling(unittest.TestCase):
     def test_preset_normalization_and_contract_point_values(self):
+        self.assertEqual(normalize_preset_name("cand0"), "cand0")
+        self.assertEqual(normalize_preset_name("intraday_5m1m"), "cand0")
+        self.assertEqual(normalize_preset_name("cand_9"), "cand0")
         self.assertEqual(normalize_preset_name("cand1"), "cand1")
         self.assertEqual(normalize_preset_name("single_3r"), "cand1")
         self.assertEqual(normalize_preset_name("cand2"), "cand2")
@@ -29,8 +33,18 @@ class TestPresetsAndRiskScaling(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_preset_name("unknown_preset")
 
+        c0 = get_preset_config("cand0")
         c1 = get_preset_config("cand1")
         c2 = get_preset_config("cand2")
+        self.assertEqual((c0["htf_minutes"], c0["ltf_minutes"]), (5, 1))
+        self.assertTrue(c0["time_filter"])
+        self.assertTrue(c0["cisd_time_filter"])
+        self.assertEqual(c0["entry_mode"], "limit")
+        self.assertEqual(c0["min_signal_level"], 2)
+        self.assertEqual((c0["sl_scale_mode"], c0["max_sl_points"]), ("points", 110.0))
+        self.assertEqual((c0["htf_buffer_scale_mode"], c0["htf_buffer_max_pts"]), ("points", 40.0))
+        self.assertEqual((c0["tp_mode"], c0["default_rr"]), ("single", 3.0))
+
         self.assertEqual((c1["htf_minutes"], c1["ltf_minutes"]), (30, 5))
         self.assertEqual((c1["tp_mode"], c1["default_rr"]), ("single", 3.0))
         self.assertEqual((c2["tp_mode"], c2["tp1_rr"], c2["default_rr"]), ("two_stage", 2.0, 4.8))
@@ -40,6 +54,8 @@ class TestPresetsAndRiskScaling(unittest.TestCase):
 
         self.assertEqual(resolve_point_value_for_contract("MXFR1"), 50.0)
         self.assertEqual(resolve_point_value_for_contract("TMFR1"), 10.0)
+        self.assertEqual(resolve_commission_for_contract("MXFR1"), 20.0)
+        self.assertEqual(resolve_commission_for_contract("TMFR1"), 10.0)
         with self.assertRaises(ValueError):
             resolve_point_value_for_contract("TXFR1")
 

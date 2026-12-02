@@ -7,3 +7,6 @@ __pycache__/
 .vscode/
 *.bak_*
 shioaji.log
+
+data_cache/*_latest.csv
+*.tmp
