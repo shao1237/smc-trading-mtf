@@ -69,6 +69,11 @@ def main():
     parser.add_argument("--api-key", type=str, default=SHIOAJI_API_KEY)
     parser.add_argument("--secret-key", type=str, default=SHIOAJI_SECRET_KEY)
     parser.add_argument("--validate", action="store_true", help="啟用 MCPT / Bootstrap / WFA 統計檢定")
+    parser.add_argument(
+        "--stress-test",
+        action="store_true",
+        help="啟用路徑×滑價敏感度矩陣（ohlc / reverse_ohlc × 2/4/6/8/10 點單邊滑價 ＋ 損益兩平耐受點數）",
+    )
     parser.add_argument("--num-tests", type=int, default=6)
     parser.add_argument("--vol-mult", type=float, default=None)
     parser.add_argument("--atr-mult", type=float, default=None)
@@ -322,6 +327,29 @@ def main():
         print(f"保守路徑 (rev_ohlc): {val_metrics['conservative_reverse_ohlc_pnl']:+,.0f} NTD")
     print("=" * 70)
     print(f"HTML 報告: {report_html_path}")
+
+    if args.stress_test:
+        print("\n" + "=" * 70)
+        print("      成本與 K 棒路徑敏感度壓力測試 (Path × 單邊滑價點數)      ")
+        print("=" * 70)
+        print(f"{'路徑':<14} | {'滑價(點/邊)':>10} | {'淨損益 (NTD)':>15} | {'平倉腿數':>8} | {'耐受額外滑價':>12}")
+        print("-" * 70)
+        for path in ("ohlc", "reverse_ohlc"):
+            base_pnl = None
+            base_extra = 0.0
+            for slip in (2.0, 4.0, 6.0, 8.0, 10.0):
+                bt_st = Backtester(**{**bt_kwargs, "intrabar_path": path, "slippage": slip})
+                st_trades, _ = bt_st.run(df_1m_exec)
+                net = float(bt_st.balance - bt_st.initial_capital)
+                tot_qty = sum(int(t["qty"]) for t in st_trades)
+                if slip == 2.0:
+                    base_pnl = net
+                    base_extra = (base_pnl / (tot_qty * 2.0 * point_value)) if tot_qty > 0 else 0.0
+                extra_str = f"{base_extra:+.2f} pt/side" if slip == 2.0 else "-"
+                print(
+                    f"{path:<14} | {slip:>10.1f} | {net:>+15,.0f} | {len(st_trades):>8d} | {extra_str:>12}"
+                )
+        print("=" * 70)
 
 
 if __name__ == "__main__":

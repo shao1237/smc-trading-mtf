@@ -112,3 +112,34 @@ def compute_sl_tp_levels(
         "min_dist": min_d1,
         "max_dist": max_d1,
     }
+
+
+def calculate_futures_pnl(
+    entry_price: float,
+    exit_price: float,
+    direction: str,
+    lots: int,
+    point_value: float,
+    roundtrip_slippage_points: float,
+    commission_per_side: float,
+    tax_rate: float,
+) -> Dict[str, float]:
+    """統一回測與實盤之期貨平倉點數、手續費、期交稅與淨損益公式（Single Source of Truth）。"""
+    direction_multiplier = 1 if direction == "LONG" else -1
+    gross_points = (exit_price - entry_price) * direction_multiplier
+    net_points = gross_points - roundtrip_slippage_points
+    commission_cost = 2.0 * commission_per_side * lots
+    tax_cost = (
+        round(entry_price * point_value * lots * tax_rate)
+        + round(exit_price * point_value * lots * tax_rate)
+    ) if tax_rate > 0 else 0.0
+    trading_cost = commission_cost + tax_cost
+    net_pnl = net_points * point_value * lots - trading_cost
+    return {
+        "gross_points": gross_points,
+        "net_points": net_points,
+        "commission_cost": commission_cost,
+        "tax_cost": tax_cost,
+        "trading_cost": trading_cost,
+        "net_pnl": net_pnl,
+    }

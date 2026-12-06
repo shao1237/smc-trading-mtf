@@ -68,3 +68,23 @@ python run_monitor.py --preset cand2 --contract TMFR1 --mode shioaji
 ```powershell
 python -m unittest discover -s . -p "test_*.py" -v
 ```
+
+### 4. 實盤（模擬）日誌 vs 同區間回測逐筆對帳
+解析 `logs/` 中的實盤/模擬 log，對同期間快取 1M K 線重播 `Backtester`，比對訊號一致率與進場／SL／TP 實測不利滑價：
+```powershell
+python run_reconcile.py --log logs/monitor_20261203_shioaji_cand2.log --csv data_cache/shioaji_TMFR1_latest.csv --preset cand2 --contract TMFR1
+# 選配匯出 Markdown 報告：
+python run_reconcile.py --log logs/monitor_20261203_shioaji_cand2.log --preset cand2 --contract TMFR1 --output reports/reconcile_20261203.md
+```
+
+### 5. 成本與 K 棒路徑敏感度壓力測試 (`--stress-test`)
+同時檢驗 `ohlc` 與保守 `reverse_ohlc` 在單邊滑價 `2 / 4 / 6 / 8 / 10` 點下的損益衰減與額外滑價損益兩平點：
+```powershell
+python run_backtest.py --preset cand2 --csv data_cache/shioaji_TXFR1_2025-01-01_2026-11-26.csv --stress-test
+```
+
+### 6. 黃金基準等價驗證 (`tools/golden_snapshot.py`)
+驗證 `cand0` / `cand1` / `cand2`（含 `MXFR1` / `TMFR1` 與 `ohlc` / `reverse_ohlc`）於 7 組情境的每筆平倉腿與淨損益完全等價：
+```powershell
+python tools/golden_snapshot.py --check golden/baseline.json
+```

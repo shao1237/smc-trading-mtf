@@ -334,6 +334,65 @@ class TestAntiRepaintingCadenceAndSignalParity(unittest.TestCase):
             # Last closed 30M bar at 09:05 must be the 08:30 bucket (closed at 09:00), NOT the unclosed 09:00 bucket!
             self.assertEqual(captured_htf_lens[0][1], pd.Timestamp("2026-06-02 08:30:00"))
 
+    def test_session_open_resets_watchdog_and_prevents_spurious_reconnect_at_0845(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = _make_monitor(tmp, preset="cand2", mode="shioaji", contract_code="TMFR1")
+            mon.last_tick_time = datetime.datetime(2026, 12, 3, 4, 59, 59)
+
+            open_ts = datetime.datetime(2026, 12, 3, 8, 45, 0)
+            mon._on_session_transition(open_ts, was_trading=False, is_trading=True)
+            self.assertEqual(mon.last_tick_time, open_ts)
+
+            # Verify _run_shioaji loop crossing 08:44:59 -> 08:45:00 does NOT trigger reconnect
+            mon.last_tick_time = datetime.datetime(2026, 12, 3, 4, 59, 59)
+            fake_times = iter([
+                datetime.datetime(2026, 12, 3, 8, 44, 59),  # initial was_trading
+                datetime.datetime(2026, 12, 3, 8, 45, 0),   # loop iter 1: transition to open!
+                datetime.datetime(2026, 12, 3, 8, 45, 1),   # loop iter 2 -> exit via KeyboardInterrupt
+            ])
+
+            class FakeDateTime(datetime.datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return next(fake_times)
+
+            sleep_calls = {"n": 0}
+
+            def fake_sleep(_sec):
+                sleep_calls["n"] += 1
+                if sleep_calls["n"] >= 2:
+                    raise KeyboardInterrupt()
+
+            reconnect_calls = []
+
+            def fake_setup(is_reconnect=False):
+                reconnect_calls.append(is_reconnect)
+
+            with patch("smc_trader.monitor.datetime.datetime", FakeDateTime), patch(
+                "smc_trader.monitor.time.sleep", side_effect=fake_sleep
+            ), patch.object(mon, "_setup_shioaji_connection", side_effect=fake_setup):
+                with self.assertRaises(KeyboardInterrupt):
+                    mon._run_shioaji()
+
+            # Only initial connect (is_reconnect=False); zero spurious reconnects at 08:45:00!
+            self.assertEqual(reconnect_calls, [False])
+
+    def test_balance_ledger_preserves_file_on_read_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bal_path = os.path.join(tmp, "bal_corrupt.json")
+            with open(bal_path, "w", encoding="utf-8") as f:
+                f.write("{corrupt-json")
+            with patch.object(LiveMonitor, "_init_history", return_value=None):
+                mon = LiveMonitor(
+                    preset="cand1",
+                    mode="mock",
+                    balance_file=bal_path,
+                    rolling_cache_file=os.path.join(tmp, "cache.csv"),
+                )
+            mon._update_balance(5000.0)
+            with open(bal_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{corrupt-json")
+
 
 if __name__ == "__main__":
     unittest.main()

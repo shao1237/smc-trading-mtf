@@ -1,0 +1,67 @@
+{
+  "cases": {
+    "cand0_mxfr1_ohlc": {
+      "preset": "cand0",
+      "contract": "MXFR1",
+      "intrabar_path": "ohlc",
+      "net_pnl": 146416.0,
+      "net_pnl_repr": "146416.0",
+      "total_legs": 296,
+      "trades_sha256": "cc0ea03a62c9985e20fd92c8376f04608ad4b40ae4778ec237d9d32e8ba71d13"
+    },
+    "cand0_mxfr1_reverse_ohlc": {
+      "preset": "cand0",
+      "contract": "MXFR1",
+      "intrabar_path": "reverse_ohlc",
+      "net_pnl": 146416.0,
+      "net_pnl_repr": "146416.0",
+      "total_legs": 296,
+      "trades_sha256": "115ef69eaef1015d35d03ddd4e524190146cbad7a6ba6e4c439433f774970f50"
+    },
+    "cand1_mxfr1_ohlc": {
+      "preset": "cand1",
+      "contract": "MXFR1",
+      "intrabar_path": "ohlc",
+      "net_pnl": 934325.225000001,
+      "net_pnl_repr": "934325.225000001",
+      "total_legs": 715,
+      "trades_sha256": "4a244bda8012ececdbd5e3ad4f9e2926bfb68dc0f7ea13c1a42d2c987e617312"
+    },
+    "cand1_mxfr1_reverse_ohlc": {
+      "preset": "cand1",
+      "contract": "MXFR1",
+      "intrabar_path": "reverse_ohlc",
+      "net_pnl": 934325.225000001,
+      "net_pnl_repr": "934325.225000001",
+      "total_legs": 715,
+      "trades_sha256": "4a244bda8012ececdbd5e3ad4f9e2926bfb68dc0f7ea13c1a42d2c987e617312"
+    },
+    "cand2_mxfr1_ohlc": {
+      "preset": "cand2",
+      "contract": "MXFR1",
+      "intrabar_path": "ohlc",
+      "net_pnl": 1126724.0250000018,
+      "net_pnl_repr": "1126724.0250000018",
+      "total_legs": 988,
+      "trades_sha256": "19873ceddb46129129ffaea96fedee1467d1877c06f4595e854c33ecf7f41ca4"
+    },
+    "cand2_mxfr1_reverse_ohlc": {
+      "preset": "cand2",
+      "contract": "MXFR1",
+      "intrabar_path": "reverse_ohlc",
+      "net_pnl": 901431.0250000018,
+      "net_pnl_repr": "901431.0250000018",
+      "total_legs": 991,
+      "trades_sha256": "0e5f3abf1a8f2426bdfe1077bc666f3e8f66e228680121f12131c5f6ffd3d019"
+    },
+    "cand1_tmfr1_ohlc": {
+      "preset": "cand1",
+      "contract": "TMFR1",
+      "intrabar_path": "ohlc",
+      "net_pnl": 172918.24500000034,
+      "net_pnl_repr": "172918.24500000034",
+      "total_legs": 715,
+      "trades_sha256": "311a84e2029af4a934063bd1c8e14285347b1fbcbb70fa3e3c2001fe0c9ddc92"
+    }
+  }
+}

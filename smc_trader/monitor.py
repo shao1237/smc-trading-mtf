@@ -1,9 +1,6 @@
 import datetime
-import glob
-import json
 import math
 import os
-import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -13,13 +10,15 @@ import pandas as pd
 import shioaji as sj
 import shioaji.constant as sc
 
-for _const_name in ("Action", "OrderType", "FuturesPriceType", "StockPriceType", "QuoteType", "OrderState"):
-    if not hasattr(sj, _const_name) and hasattr(sc, _const_name):
-        setattr(sj, _const_name, getattr(sc, _const_name))
-
 import smc_trader.config as _cfg
+from smc_trader.broker_shioaji import (
+    ShioajiBroker,
+    extract_order_id,
+    extract_trade_id,
+    is_order_rejected_or_cancelled,
+    normalize_action,
+)
 from smc_trader.config import (
-    COMMISSION_FEE,
     CONTRACT_CODE,
     DEFAULT_PRESET,
     ENTRY_WINDOW_END,
@@ -28,10 +27,7 @@ from smc_trader.config import (
     INTRADAY_EXIT_END,
     INTRADAY_EXIT_START,
     MAX_GAP_FILTER_POINTS,
-    SHIOAJI_SIMULATION,
     SLIPPAGE_POINTS,
-    TELEGRAM_SETTLEMENT_CHAT_ID,
-    TELEGRAM_SIGNAL_CHAT_ID,
     get_preset_config,
     resolve_commission_for_contract,
     resolve_point_value_for_contract,
@@ -41,34 +37,46 @@ from smc_trader.data_provider import (
     is_session_closing_bar,
     normalize_1m_timestamps,
     resample_timeframe,
-    resolve_shioaji_contract,
+)
+from smc_trader.engine import (
+    EngineRuleConfig,
+    aligned_entry_signal,
+    display_signal,
+    entry_block_reason,
+    runner_reverse_flags,
+    stop_hit_range as _engine_stop_hit_range,
+    target_hit_range as _engine_target_hit_range,
+)
+from smc_trader.history_store import (
+    HistoryStore,
+    is_off_hours,
+    is_txf_trading_time,
 )
 from smc_trader.logger import get_logger
-from smc_trader.risk import compute_sl_tp_levels, resolve_sl_bounds
+from smc_trader.notifier import BalanceLedger, TradeNotifier
+from smc_trader.risk import calculate_futures_pnl, compute_sl_tp_levels, resolve_sl_bounds
 from smc_trader.smc_detector import SMCDetector
-from smc_trader.telegram_sender import flush_telegram_queue, send_telegram_notification
 
 C_GREEN = "\033[92m"
 C_RED = "\033[91m"
 C_YELLOW = "\033[93m"
-C_BLUE = "\033[94m"
 C_CYAN = "\033[96m"
 C_BOLD = "\033[1m"
 C_RESET = "\033[0m"
 
-# 6000 根 1M K 棒 ≈ 200 根 30M K 棒（約 5 個完整日夜交易日），確保 30M Swing 與 ATR 暖機充足
-MAX_HISTORY_BARS = 6000
 ROUNDTRIP_SLIPPAGE_PTS = SLIPPAGE_POINTS * 2
 
 logger = get_logger()
 
 
 class LiveMonitor:
-    """多週期 (30M/5M) 全天 24H 市價單即時監控與下單引擎。
+    """多週期 (cand0 / cand1 / cand2) 即時監控與下單協調器。
 
-    雙節奏設計：
-    - 價格保護出場（SL2/SL1、TP1/TP、保本價、ISQ）：逐 Tick + 每根 1M 收棒即時檢查。
-    - SMC 結構訊號與反手（30M BOS + 5M Sweep/MSS/CISD）：嚴格僅於 LTF (5M) K 棒正式收線時評估一次，防止盤中未收盤重繪。
+    職責分工：
+    - HistoryStore: 1M 滾動快取、K 線缺口回補、原子存檔與盤時判定
+    - ShioajiBroker: 連線、合約解析 (含防 TXF 鎖定)、跨合約回報隔離與重試下單
+    - BalanceLedger / TradeNotifier: 餘額帳本與 Telegram 戰報
+    - engine.py / risk.py: 與 Backtester 共用之純函式策略與損益狀態機
     """
 
     def __init__(
@@ -164,6 +172,25 @@ class LiveMonitor:
         self.min_signal_level = int(pcfg["min_signal_level"])
         self.skip_session_end = bool(pcfg["skip_session_end"])
         self.cisd_time_filter = bool(pcfg["cisd_time_filter"])
+        self.rule_cfg = EngineRuleConfig(
+            htf_minutes=self.htf_minutes,
+            ltf_minutes=self.ltf_minutes,
+            entry_mode=self.entry_mode,
+            sl_mode=self.sl_mode,
+            tp_mode=self.tp_mode,
+            isq_mode=self.isq_mode,
+            time_filter=self.time_filter,
+            skip_session_end=self.skip_session_end,
+            min_signal_level=self.min_signal_level,
+            isq_start_sec=self.isq_start_sec,
+            isq_end_sec=self.isq_end_sec,
+            entry_start_sec=self.entry_start_sec,
+            entry_end_sec=self.entry_end_sec,
+            entry_window_start=ENTRY_WINDOW_START,
+            entry_window_end=ENTRY_WINDOW_END,
+            intraday_exit_start=INTRADAY_EXIT_START,
+            intraday_exit_end=INTRADAY_EXIT_END,
+        )
 
         self.mode = mode
         self.api_key = api_key
@@ -201,23 +228,33 @@ class LiveMonitor:
         )
 
         self._lock = threading.RLock()
-        self.history_1m: List[Dict[str, Any]] = []
-        self.current_bar_1m: Optional[Dict[str, Any]] = None
         self._last_evaluated_ltf_ts: Optional[pd.Timestamp] = None
-
         self.active_position: Optional[Dict[str, Any]] = None
         self.pending_entry_order: Optional[Dict[str, Any]] = None
         self.mock_pending_order: Optional[Dict[str, Any]] = None
         self.last_tick_time: Optional[datetime.datetime] = None
-        self.api: Optional[Any] = None
-        self.contract: Optional[Any] = None
 
+        self.history_store = HistoryStore(
+            contract_code=self.contract_code,
+            preset=self.preset,
+            mode=self.mode,
+            htf_minutes=self.htf_minutes,
+            ltf_minutes=self.ltf_minutes,
+            rolling_cache_file=rolling_cache_file,
+            lock=self._lock,
+        )
+        self.broker = ShioajiBroker(
+            contract_code=self.contract_code,
+            api_key=self.api_key,
+            secret_key=self.secret_key,
+            lock=self._lock,
+        )
         if balance_file is not None:
-            self.balance_file = balance_file
+            resolved_bal = balance_file
         else:
             mode_tag = "shioaji" if self.mode == "shioaji" else "mock"
             contract_tag = self.contract_code.lower()
-            self.balance_file = os.path.abspath(
+            resolved_bal = os.path.abspath(
                 os.path.join(
                     os.path.dirname(__file__),
                     "..",
@@ -225,415 +262,118 @@ class LiveMonitor:
                     f"balance_{mode_tag}_{self.preset}_{contract_tag}.json",
                 )
             )
-        self.rolling_cache_file = rolling_cache_file
+        self.ledger = BalanceLedger(resolved_bal, lock=self._lock)
+        self.notifier = TradeNotifier()
 
         self._init_balance_file()
         if self.mode != "shioaji":
             self._init_history()
 
-    @staticmethod
-    def _normalize_action(action: Any) -> Optional[str]:
-        if action is None:
-            return None
-        val = getattr(action, "value", None)
-        s = str(val if val is not None else action).strip()
-        if "." in s:
-            s = s.split(".")[-1]
-        low = s.lower()
-        if low in ("buy", "b"):
-            return "Buy"
-        if low in ("sell", "s"):
-            return "Sell"
-        return None
+    # --- 相容性屬性轉發（讓測試與外部呼叫端維持既有介面） ---
+    @property
+    def history_1m(self) -> List[Dict[str, Any]]:
+        return self.history_store.history_1m
 
-    @staticmethod
-    def _extract_order_id(msg: Dict[str, Any]) -> Optional[str]:
-        if not isinstance(msg, dict):
-            return None
-        order_part = msg.get("order") if isinstance(msg.get("order"), dict) else {}
-        status_part = msg.get("status") if isinstance(msg.get("status"), dict) else {}
-        for cand in (
-            order_part.get("id"),
-            order_part.get("ordno"),
-            status_part.get("id"),
-            msg.get("id"),
-            msg.get("ordno"),
-        ):
-            if cand is not None and str(cand).strip() != "":
-                return str(cand)
-        return None
+    @history_1m.setter
+    def history_1m(self, value: List[Dict[str, Any]]) -> None:
+        self.history_store.history_1m = value
 
-    @staticmethod
-    def _extract_trade_id(trade: Any) -> Optional[str]:
-        if trade is None:
-            return None
-        order = getattr(trade, "order", None)
-        status = getattr(trade, "status", None)
-        for cand in (
-            getattr(order, "id", None),
-            getattr(order, "ordno", None),
-            getattr(status, "id", None),
-        ):
-            if cand is not None and str(cand).strip() != "":
-                return str(cand)
-        return None
+    @property
+    def current_bar_1m(self) -> Optional[Dict[str, Any]]:
+        return self.history_store.current_bar_1m
 
-    @staticmethod
-    def _is_order_rejected_or_cancelled(msg: Dict[str, Any]) -> Tuple[bool, str]:
-        if not isinstance(msg, dict):
-            return False, ""
-        st = msg.get("status")
-        st_name = ""
-        if isinstance(st, dict):
-            st_name = str(st.get("status") or st.get("state") or "")
-        elif st is not None:
-            st_name = str(getattr(st, "name", st))
+    @current_bar_1m.setter
+    def current_bar_1m(self, value: Optional[Dict[str, Any]]) -> None:
+        self.history_store.current_bar_1m = value
 
-        op = msg.get("operation") if isinstance(msg.get("operation"), dict) else {}
-        op_code = str(op.get("op_code", "")).strip()
-        op_type = str(op.get("op_type", "")).strip()
-        op_msg = str(op.get("op_msg", "")).strip()
+    @property
+    def rolling_cache_file(self) -> Optional[str]:
+        return self.history_store.rolling_cache_file
 
-        norm = st_name.strip().lower()
-        if "." in norm:
-            norm = norm.split(".")[-1]
-        if norm in ("cancelled", "canceled", "failed", "inactive", "rejected", "error"):
-            return True, op_msg or st_name
-        if op_code and op_code != "00":
-            return True, op_msg or f"op_code={op_code}"
-        if op_type.lower() in ("failed", "reject", "rejected"):
-            return True, op_msg or op_type
-        return False, ""
+    @rolling_cache_file.setter
+    def rolling_cache_file(self, value: Optional[str]) -> None:
+        self.history_store.rolling_cache_file = value
+
+    @property
+    def api(self) -> Optional[Any]:
+        return self.broker.api
+
+    @api.setter
+    def api(self, value: Optional[Any]) -> None:
+        self.broker.api = value
+
+    @property
+    def contract(self) -> Optional[Any]:
+        return self.broker.contract
+
+    @contract.setter
+    def contract(self, value: Optional[Any]) -> None:
+        self.broker.contract = value
+
+    @property
+    def balance_file(self) -> str:
+        return self.ledger.balance_file
+
+    @balance_file.setter
+    def balance_file(self, value: str) -> None:
+        self.ledger.balance_file = value
+
+    # --- 相容靜態／模組輔助介面 ---
+    _normalize_action = staticmethod(normalize_action)
+    _extract_order_id = staticmethod(extract_order_id)
+    _extract_trade_id = staticmethod(extract_trade_id)
+    _is_order_rejected_or_cancelled = staticmethod(is_order_rejected_or_cancelled)
 
     def _normalize_df_1m(self, df: pd.DataFrame) -> pd.DataFrame:
         return normalize_1m_timestamps(df)
 
     def _resolve_contract(self, api: Any, symbol: Optional[str] = None) -> Any:
-        target = symbol or self.contract_code or CONTRACT_CODE
-        if str(target).upper().startswith("TXF"):
-            raise ValueError(f"禁止解析大台合約 {target}，僅允許微台/小台合約")
-        contract = resolve_shioaji_contract(api, target)
-        if contract is not None:
-            code = str(getattr(contract, "code", "")).upper()
-            if code.startswith("TXF"):
-                raise ValueError(f"合約解析違規回傳大台 {code}，已拒絕下單")
-        return contract
-
-    def _target_contract_prefixes(self) -> Tuple[str, ...]:
-        """回傳本實例專屬之期貨商品前綴，確保同帳號雙開 MXF 與 TMF 時回報與對帳完全隔離。"""
-        if self.contract_code.startswith("TMF"):
-            prefixes: Tuple[str, ...] = ("TMF",)
-        else:
-            prefixes = ("MXF", "MTX")
-        if self.contract is not None:
-            c_code = str(getattr(self.contract, "code", "")).upper()
-            if c_code[:3] in ("MXF", "MTX", "TMF"):
-                prefixes = tuple(dict.fromkeys((c_code[:3], *prefixes)))
-        return prefixes
-
-    @staticmethod
-    def _extract_msg_contract_code(msg: Dict[str, Any]) -> str:
-        """從 Shioaji FuturesOrder / FuturesDeal 回報字典取出商品代碼（若測試模擬未提供則回傳空字串）。"""
-        if not isinstance(msg, dict):
-            return ""
-        c_part = msg.get("contract")
-        if isinstance(c_part, dict) and c_part.get("code"):
-            return str(c_part["code"]).strip().upper()
-        for k in ("full_code", "code"):
-            if msg.get(k):
-                return str(msg[k]).strip().upper()
-        return ""
-
-    def _is_msg_for_this_contract(self, msg: Dict[str, Any]) -> bool:
-        """檢查委託／成交回報是否屬於本實例監控的商品代碼；未帶代碼的模擬字典預設放行。"""
-        msg_code = self._extract_msg_contract_code(msg)
-        if not msg_code:
-            return True
-        return msg_code.startswith(self._target_contract_prefixes())
+        return self.broker.resolve_contract(api, symbol)
 
     def _get_rolling_cache_path(self) -> str:
-        if self.rolling_cache_file is not None:
-            return self.rolling_cache_file
-        from smc_trader.config import DATA_CACHE_DIR
-        return os.path.join(DATA_CACHE_DIR, f"shioaji_{self.contract_code}_{self.preset}_latest.csv")
+        return self.history_store.get_rolling_cache_path()
 
     def _init_history(self):
-        logger.info(
-            f"正在載入初始歷史數據，建立 {self.htf_minutes}M/{self.ltf_minutes}M 多週期結構基礎..."
-        )
-        from smc_trader.config import DATA_CACHE_DIR
-
-        rolling_cache = self._get_rolling_cache_path()
-        contract_latest = os.path.join(DATA_CACHE_DIR, f"shioaji_{self.contract_code}_latest.csv")
-        legacy_latest = os.path.join(DATA_CACHE_DIR, "shioaji_TXFR1_latest.csv")
-
-        latest_cache = None
-        if self.mode == "shioaji":
-            if os.path.exists(rolling_cache):
-                latest_cache = rolling_cache
-            elif os.path.exists(contract_latest):
-                latest_cache = contract_latest
-            elif os.path.exists(legacy_latest):
-                latest_cache = legacy_latest
-            else:
-                cache_files = glob.glob(
-                    os.path.join(DATA_CACHE_DIR, f"shioaji_{self.contract_code}_*.csv")
-                )
-                if not cache_files:
-                    cache_files = glob.glob(os.path.join(DATA_CACHE_DIR, "shioaji_TXFR1_*.csv"))
-                latest_cache = max(cache_files, key=os.path.getmtime) if cache_files else None
-        else:
-            if os.path.exists(rolling_cache):
-                latest_cache = rolling_cache
-            elif os.path.exists(contract_latest):
-                latest_cache = contract_latest
-            elif os.path.exists(legacy_latest):
-                latest_cache = legacy_latest
-
-        if latest_cache:
-            try:
-                df_cache = pd.read_csv(latest_cache)
-                df_cache = self._normalize_df_1m(df_cache)
-                df_init = df_cache.tail(MAX_HISTORY_BARS).copy()
-                with self._lock:
-                    self.history_1m = [
-                        {
-                            "ts": pd.to_datetime(r["ts"]).to_pydatetime().replace(tzinfo=None),
-                            "open": float(r["open"]),
-                            "high": float(r["high"]),
-                            "low": float(r["low"]),
-                            "close": float(r["close"]),
-                            "volume": int(r["volume"]),
-                        }
-                        for _, r in df_init.iterrows()
-                    ]
-                logger.info(
-                    f"成功自本地快取 {os.path.basename(latest_cache)} 載入 {len(self.history_1m)} 根 1M K 線歷史數據！"
-                )
-                if self.api is not None:
-                    self._backfill_history_gap()
-                return
-            except Exception as e:
-                logger.warning(f"嘗試自本地快取加載數據失敗: {e}，改採模擬數據暖機...")
-
-        # Mock / fallback：產生 1800 根 1M K 線（足夠合成 60 根 30M K 線完成 Swing 與 ATR 暖機）
-        rng = np.random.default_rng(42)
-        base_price = 23000.0
-        now = datetime.datetime.now().replace(second=0, microsecond=0)
-        bars: List[Dict[str, Any]] = []
-        for i in range(1800):
-            ts = now - datetime.timedelta(minutes=1800 - i)
-            o = base_price + float(rng.normal(0, 4.0))
-            c = o + float(rng.normal(0, 4.5))
-            h = max(o, c) + float(rng.exponential(2.0))
-            l = min(o, c) - float(rng.exponential(2.0))
-            vol = int(rng.integers(200, 1000))
-            if i % 120 == 60:
-                l -= 45.0
-            if i % 120 == 100:
-                h += 45.0
-            bars.append({
-                "ts": ts,
-                "open": round(o, 1),
-                "high": round(h, 1),
-                "low": round(l, 1),
-                "close": round(c, 1),
-                "volume": vol,
-            })
-            base_price = c
-        with self._lock:
-            self.history_1m = bars
-        logger.info(f"初始模擬歷史數據載入完畢，共 {len(self.history_1m)} 根 1M K 線。")
+        backfill = self._backfill_history_gap if self.api is not None else None
+        self.history_store.init_history(backfill_fn=backfill)
 
     def _merge_bars_into_history(self, new_bars: List[Dict[str, Any]]) -> int:
-        with self._lock:
-            by_ts: Dict[datetime.datetime, Dict[str, Any]] = {}
-            for bar in self.history_1m:
-                ts = pd.to_datetime(bar["ts"]).to_pydatetime().replace(tzinfo=None)
-                by_ts[ts] = {**bar, "ts": ts}
-            added = 0
-            for bar in new_bars:
-                ts = pd.to_datetime(bar["ts"]).to_pydatetime().replace(tzinfo=None)
-                if ts not in by_ts:
-                    added += 1
-                by_ts[ts] = {**bar, "ts": ts}
-            sorted_ts = sorted(by_ts.keys())
-            if len(sorted_ts) > MAX_HISTORY_BARS:
-                sorted_ts = sorted_ts[-MAX_HISTORY_BARS:]
-            self.history_1m = [by_ts[ts] for ts in sorted_ts]
-            return added
+        return self.history_store.merge_bars(new_bars)
 
     def _backfill_history_gap(self, max_backfill_days: int = 7):
-        with self._lock:
-            if not self.history_1m:
-                return
-            last_ts = self.history_1m[-1]["ts"]
-        now = datetime.datetime.now()
-        gap = now - last_ts
-        if gap <= datetime.timedelta(minutes=2):
-            logger.info("快取資料已經夠新，不需要補拉缺口。")
-            return
-
-        fetch_start = last_ts + datetime.timedelta(minutes=1)
-        max_start = now - datetime.timedelta(days=max_backfill_days)
-        if fetch_start < max_start:
-            logger.warning(
-                f"⚠️ 快取缺口長達 {gap}，超過上限 {max_backfill_days} 天，只回補最近 {max_backfill_days} 天。"
-            )
-            fetch_start = max_start
-
-        try:
-            contract = self._resolve_contract(self.api, self.contract_code)
-            if contract is None:
-                logger.warning(f"補拉缺口時找不到 {self.contract_code} 合約，沿用現有快取。")
-                return
-
-            start_str = fetch_start.strftime("%Y-%m-%d")
-            end_str = now.strftime("%Y-%m-%d")
-            logger.info(
-                f"🔄 正在用 Shioaji API 補拉 {start_str} ~ {end_str} 的 1M K 線缺口（最後資料：{last_ts}）..."
-            )
-            kbars = self.api.kbars(contract=contract, start=start_str, end=end_str)
-            if not kbars or len(kbars.ts) == 0:
-                return
-
-            df_new = pd.DataFrame({**kbars})
-            df_new["ts"] = (pd.to_datetime(df_new["ts"]) - pd.Timedelta(minutes=1)).dt.floor("min")
-            df_new = df_new.rename(
-                columns={"Open": "open", "High": "high", "Low": "low", "Close": "close", "Volume": "volume"}
-            )[["ts", "open", "high", "low", "close", "volume"]]
-            df_new = df_new[df_new["ts"] > last_ts].drop_duplicates(subset=["ts"]).sort_values("ts")
-            if df_new.empty:
-                return
-
-            new_bars = [
-                {
-                    "ts": pd.to_datetime(r["ts"]).to_pydatetime().replace(tzinfo=None),
-                    "open": float(r["open"]),
-                    "high": float(r["high"]),
-                    "low": float(r["low"]),
-                    "close": float(r["close"]),
-                    "volume": int(r["volume"]),
-                }
-                for _, r in df_new.iterrows()
-            ]
-            added = self._merge_bars_into_history(new_bars)
-            logger.info(f"✅ 已回補 {added} 根 1M K 線，history_1m 共 {len(self.history_1m)} 根。")
-            self._save_rolling_cache()
-        except Exception as e:
-            logger.warning(f"回補歷史 K 線缺口失敗: {e}")
+        self.history_store.backfill_gap(
+            self.api, self._resolve_contract, max_backfill_days=max_backfill_days
+        )
 
     def _save_rolling_cache(self):
-        with self._lock:
-            if not self.history_1m:
-                return
-            snapshot = list(self.history_1m[-MAX_HISTORY_BARS:])
-        try:
-            cache_file = self._get_rolling_cache_path()
-            parent = os.path.dirname(os.path.abspath(cache_file))
-            os.makedirs(parent, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix=".cache_", suffix=".tmp", dir=parent)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                    pd.DataFrame(snapshot).to_csv(f, index=False)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, cache_file)
-            except Exception:
-                try:
-                    if os.path.exists(tmp_path):
-                        os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
-            logger.info(f"💾 已將最新歷史資料（共 {len(snapshot)} 根）寫回滾動快取：{cache_file}")
-        except Exception as e:
-            logger.warning(f"寫回滾動快取失敗：{e}")
+        self.history_store.save_rolling_cache()
 
     def _is_txf_trading_time(self, dt: Optional[datetime.datetime] = None) -> bool:
-        if dt is None:
-            dt = datetime.datetime.now()
-        weekday = dt.weekday()
-        hm = (dt.hour, dt.minute)
-        if weekday == 6:
-            return False
-        if weekday == 5:
-            return hm < (5, 0)
-        if weekday == 0:
-            return ((8, 45) <= hm < (13, 45)) or (hm >= (15, 0))
-        return (hm < (5, 0)) or ((8, 45) <= hm < (13, 45)) or (hm >= (15, 0))
+        return is_txf_trading_time(dt)
 
     @staticmethod
     def _is_off_hours(dt: datetime.datetime) -> bool:
-        t = dt.time()
-        return (datetime.time(13, 45) <= t < datetime.time(15, 0)) or (
-            datetime.time(5, 0) <= t < datetime.time(8, 45)
-        )
+        return is_off_hours(dt)
 
     def _safe_logout(self):
-        with self._lock:
-            api = self.api
-        if api is not None:
-            try:
-                api.logout()
-            except Exception:
-                pass
+        self.broker.safe_logout()
+
+    def _init_balance_file(self):
+        self.ledger.init_balance_file()
+
+    def _get_balance(self) -> float:
+        return self.ledger.get_balance()
+
+    def _update_balance(self, pnl: float):
+        self.ledger.update_balance(pnl)
 
     def _reconcile_broker_positions(self) -> None:
         """開機與斷線重連時向 Shioaji 查詢真實未平倉部位並與本地狀態對帳。"""
         with self._lock:
-            api = self.api
-            contract = self.contract
-            if api is None or not hasattr(api, "list_positions"):
+            net_res = self.broker.query_net_position()
+            if net_res is None:
                 return
-
-            account = getattr(api, "futopt_account", None)
-            if hasattr(api, "update_status"):
-                try:
-                    api.update_status(account)
-                except Exception as e:
-                    logger.warning(f"對帳前 update_status 略過: {e}")
-
-            try:
-                positions = api.list_positions(account) if account is not None else api.list_positions()
-            except Exception as e:
-                logger.warning(f"查詢 Shioaji 真實部位失敗，略過對帳: {e}")
-                return
-
-            target_prefixes = self._target_contract_prefixes()
-
-            long_qty = 0
-            long_val = 0.0
-            short_qty = 0
-            short_val = 0.0
-            for p in positions or []:
-                p_code = str(getattr(p, "code", "")).upper()
-                if p_code and not p_code.startswith(target_prefixes):
-                    continue
-                qty = int(getattr(p, "quantity", 0) or 0)
-                if qty <= 0:
-                    continue
-                price = float(getattr(p, "price", 0.0) or 0.0)
-                act = self._normalize_action(getattr(p, "direction", None))
-                if act == "Buy":
-                    long_qty += qty
-                    long_val += price * qty
-                elif act == "Sell":
-                    short_qty += qty
-                    short_val += price * qty
-
-            net_qty = long_qty - short_qty
-            broker_dir: Optional[str] = None
-            broker_lots = 0
-            broker_avg = 0.0
-            if net_qty > 0:
-                broker_dir = "LONG"
-                broker_lots = net_qty
-                broker_avg = (long_val / long_qty) if long_qty > 0 else 0.0
-            elif net_qty < 0:
-                broker_dir = "SHORT"
-                broker_lots = abs(net_qty)
-                broker_avg = (short_val / short_qty) if short_qty > 0 else 0.0
+            broker_dir, broker_lots, broker_avg = net_res
 
             if broker_lots > 0 and self.active_position is None:
                 _, max_dist = resolve_sl_bounds(
@@ -681,7 +421,7 @@ class LiveMonitor:
                     f"已重建監控接管風控 (SL={sl_price:.1f}, {tp_label}={tp_disp:.1f})。"
                 )
                 logger.warning(warn_msg)
-                send_telegram_notification(warn_msg, chat_id=TELEGRAM_SETTLEMENT_CHAT_ID)
+                self.notifier.send_settlement_alert(warn_msg)
             elif broker_lots == 0 and self.active_position is not None:
                 logger.warning("⚠️ [部位對帳清理] 券商帳戶已無未平倉部位，清除本地殘留 active_position / pending_close。")
                 self.active_position = None
@@ -700,40 +440,19 @@ class LiveMonitor:
                     pos["remaining_lots"] = broker_lots
 
     def _setup_shioaji_connection(self, is_reconnect: bool = False):
-        if not self.api_key or not self.secret_key:
-            raise ValueError("Shioaji 登入資訊不足，請設定 api_key 與 secret_key")
-
         with self._lock:
             if is_reconnect:
                 logger.info(f"{C_CYAN}正在自動重新連線 Shioaji API...{C_RESET}")
-                self._safe_logout()
-                self.current_bar_1m = None
             else:
                 logger.info(f"{C_CYAN}正在登入 Shioaji API 進行實時監控...{C_RESET}")
 
-            api = sj.Shioaji(simulation=SHIOAJI_SIMULATION)
-            api.login(api_key=self.api_key, secret_key=self.secret_key, receive_window=60000)
-            logger.info(f"{C_GREEN}登入成功！正在取得合約 ({self.contract_code})...{C_RESET}")
-
-            api.set_order_callback(self._on_order_callback)
-
-            contract = self._resolve_contract(api, self.contract_code)
-            if contract is None:
-                raise ValueError(f"找不到 {self.contract_code} 期貨合約")
-
-            self.api = api
-            self.contract = contract
-
-            @api.on_tick_fop_v1()
-            def on_tick(exchange, tick):
-                try:
-                    if getattr(tick, "simtrade", 0):
-                        return
-                    self._process_new_tick(float(tick.close), int(tick.volume), tick.datetime)
-                except Exception as e:
-                    logger.exception(f"處理即時 Tick 時發生例外，本筆 tick 已略過: {e}")
-
-            api.quote.subscribe(contract, quote_type=sj.QuoteType.Tick)
+            contract = self.broker.connect(
+                is_reconnect=is_reconnect,
+                on_order_callback=self._on_order_callback,
+                on_tick_callback=self._process_new_tick,
+                clear_current_bar_fn=lambda: setattr(self, "current_bar_1m", None),
+            )
+            logger.info(f"{C_GREEN}登入成功！已取得合約 ({contract.code})...{C_RESET}")
             self.last_tick_time = datetime.datetime.now()
 
             if not is_reconnect:
@@ -762,27 +481,11 @@ class LiveMonitor:
                 logger.info(f"{C_GREEN}✅ Shioaji 重連完成！已恢復即時報價監聽。{C_RESET}")
 
     def _place_shioaji_order_with_retry(self, order, purpose: str = "委託"):
-        with self._lock:
-            if self.api is None or self.contract is None:
-                raise RuntimeError("Shioaji API 或合約尚未初始化")
-
-            max_attempts = 2
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    return self.api.place_order(self.contract, order)
-                except Exception as e:
-                    err_str = str(e)
-                    is_auth_error = any(
-                        kw in err_str
-                        for kw in ("401", "Token is expired", "Session error", "SessionNotEstablished", "NotReady")
-                    )
-                    if is_auth_error and attempt < max_attempts:
-                        logger.warning(
-                            f"⚠️ [Shioaji 下單攔截] {purpose} 送出時發生認證異常 ({err_str})，正在自動重登重試..."
-                        )
-                        self._setup_shioaji_connection(is_reconnect=True)
-                        continue
-                    raise
+        return self.broker.place_order_with_retry(
+            order,
+            purpose=purpose,
+            reconnect_fn=lambda: self._setup_shioaji_connection(is_reconnect=True),
+        )
 
     def run(self):
         try:
@@ -805,7 +508,7 @@ class LiveMonitor:
             self._flush_current_bar_on_session_close(datetime.datetime.now(), allow_isq=False)
             self._save_rolling_cache()
             self._safe_logout()
-            flush_telegram_queue(timeout=2.0)
+            self.notifier.flush(timeout=2.0)
 
     def _run_isq_cleanup(self, ref_dt: datetime.datetime) -> None:
         with self._lock:
@@ -841,6 +544,14 @@ class LiveMonitor:
         if flushed:
             self._save_rolling_cache()
 
+    def _on_session_transition(
+        self, now: datetime.datetime, was_trading: bool, is_trading: bool
+    ) -> None:
+        """休市轉開盤瞬間（如 08:45 / 15:00）重設 last_tick_time，避免將盤間休市計入斷線看門狗。"""
+        if not was_trading and is_trading:
+            with self._lock:
+                self.last_tick_time = now
+
     def _run_shioaji(self):
         self._setup_shioaji_connection(is_reconnect=False)
         RECONNECT_TIMEOUT_SECONDS = 90
@@ -857,6 +568,7 @@ class LiveMonitor:
 
             if was_trading and not is_trading:
                 self._flush_current_bar_on_session_close(now, allow_isq=True)
+            self._on_session_transition(now, was_trading, is_trading)
             was_trading = is_trading
 
             with self._lock:
@@ -888,15 +600,15 @@ class LiveMonitor:
                     last_closed_notice_time = current_ts
 
     def _handle_order_status_event(self, msg: Dict[str, Any]) -> None:
-        if not self._is_msg_for_this_contract(msg):
+        if not self.broker.is_msg_for_this_contract(msg):
             return
-        rejected, err_detail = self._is_order_rejected_or_cancelled(msg)
+        rejected, err_detail = is_order_rejected_or_cancelled(msg)
         if not rejected:
             return
 
-        ord_id = self._extract_order_id(msg)
+        ord_id = extract_order_id(msg)
         ord_part = msg.get("order") if isinstance(msg.get("order"), dict) else {}
-        action = self._normalize_action(ord_part.get("action") or msg.get("action"))
+        action = normalize_action(ord_part.get("action") or msg.get("action"))
 
         pending = self.pending_entry_order
         if pending is not None:
@@ -933,9 +645,8 @@ class LiveMonitor:
                 if close_info.get("stage_type") == "REVERSE":
                     pos.pop("pending_reverse_order", None)
                 logger.error(f"❌ [平倉委託拒單/取消] 已解除 pending_close 死鎖 ({err_detail})")
-                send_telegram_notification(
-                    f"🚨 <b>[平倉委託拒單/取消]</b> 已自動解除鎖定將重試\n原因：<code>{err_detail}</code>",
-                    chat_id=TELEGRAM_SETTLEMENT_CHAT_ID,
+                self.notifier.send_settlement_alert(
+                    f"🚨 <b>[平倉委託拒單/取消]</b> 已自動解除鎖定將重試\n原因：<code>{err_detail}</code>"
                 )
                 return
 
@@ -959,9 +670,8 @@ class LiveMonitor:
             if filled <= 0:
                 self.active_position = None
                 logger.error(f"❌ [初倉委託拒單/取消] 0 口成交，已清除本地幽靈部位 ({err_detail})")
-                send_telegram_notification(
-                    f"🚨 <b>[初倉委託拒單/取消]</b> 已清除本地未成交部位\n原因：<code>{err_detail}</code>",
-                    chat_id=TELEGRAM_SETTLEMENT_CHAT_ID,
+                self.notifier.send_settlement_alert(
+                    f"🚨 <b>[初倉委託拒單/取消]</b> 已清除本地未成交部位\n原因：<code>{err_detail}</code>"
                 )
             elif filled < pos.get("lots", filled):
                 pos["lots"] = filled
@@ -1009,12 +719,12 @@ class LiveMonitor:
 
                 futures_deal = getattr(os_cls, "FuturesDeal", None)
                 if stat == futures_deal or getattr(stat, "name", "") == "FuturesDeal":
-                    if not self._is_msg_for_this_contract(msg):
+                    if not self.broker.is_msg_for_this_contract(msg):
                         return
-                    action = self._normalize_action(msg.get("action"))
+                    action = normalize_action(msg.get("action"))
                     price = float(msg.get("price"))
                     fill_qty = int(msg.get("quantity"))
-                    ord_id = self._extract_order_id(msg)
+                    ord_id = extract_order_id(msg)
                     print()
                     logger.info(f"⚡ [成交回報] Action: {action or msg.get('action')}, 價格: {price}, 口數: {fill_qty}")
 
@@ -1025,8 +735,7 @@ class LiveMonitor:
                         pending_action = "Buy" if self.pending_entry_order["direction"] == "LONG" else "Sell"
                         if action is None or action == pending_action:
                             self._activate_pending_entry_on_deal(price, fill_qty, ord_id)
-                            pos = self.active_position
-                            self._send_open_report_if_needed(pos, price)
+                            self._send_open_report_if_needed(self.active_position, price)
                             return
 
                     pos = self.active_position
@@ -1077,50 +786,32 @@ class LiveMonitor:
         except Exception as e:
             logger.error(f"處理成交/委託回報失敗: {e}")
 
-    def _send_open_report_if_needed(self, pos: Dict[str, Any], fill_price: float) -> None:
-        if pos.get("entry_notice_sent", False):
+    def _send_open_report_if_needed(self, pos: Optional[Dict[str, Any]], fill_price: float) -> None:
+        if pos is None or pos.get("entry_notice_sent", False):
             return
         pos["entry_notice_sent"] = True
-        direction = pos.get("direction", "UNKNOWN")
-        dir_label = "多單買進" if direction == "LONG" else "空單賣出"
-        dt_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        e_int = int(round(float(fill_price)))
-        sl_int = int(round(pos.get("sl", 0)))
-        if self.tp_mode == "single":
-            tp_int = int(round(pos.get("tp2", pos.get("tp1", 0))))
-            tp_label = "目標 TP"
-        else:
-            tp_int = int(round(pos.get("tp1", 0)))
-            tp_label = "目標 TP1"
-        lots = pos.get("target_lots", pos.get("lots", self.order_lots))
         contract_label = getattr(self.contract, "code", None) or self.contract_code
-
-        open_msg = (
-            f"🆕 <b>[SMC-MTF 開倉戰報 - {contract_label} ({self.preset})]</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"<b>成交時間</b>：{dt_str}\n"
-            f"<b>交易方向</b>：{direction} ({dir_label})\n"
-            f"<b>成交價格</b>：<code>{e_int}</code>\n"
-            f"<b>設定 SL</b>：<code>{sl_int}</code>｜<b>{tp_label}</b>：<code>{tp_int}</code>\n"
-            f"<b>委託口數</b>：{lots} 口"
+        lots = pos.get("target_lots", pos.get("lots", self.order_lots))
+        self.notifier.send_open_report(
+            contract_label=contract_label,
+            preset=self.preset,
+            direction=pos.get("direction", "UNKNOWN"),
+            fill_price=fill_price,
+            sl=pos.get("sl", 0),
+            tp1=pos.get("tp1", 0),
+            tp2=pos.get("tp2", pos.get("tp1", 0)),
+            tp_mode=self.tp_mode,
+            lots=lots,
         )
-        send_telegram_notification(open_msg, chat_id=TELEGRAM_SETTLEMENT_CHAT_ID)
 
     def _latest_price(self) -> Optional[float]:
-        with self._lock:
-            if self.current_bar_1m is not None:
-                return float(self.current_bar_1m["close"])
-            if self.history_1m:
-                return float(self.history_1m[-1]["close"])
-            return None
+        return self.history_store.latest_price()
 
     def _process_settlement_deal(self, exit_price: float, close_info: dict):
         pos = self.active_position
         if not pos:
             return
 
-        dt_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        dir_label = "多單 (LONG)" if pos["direction"] == "LONG" else "空單 (SHORT)"
         entry_p = pos.get("real_entry_price", pos["entry_price"])
         req_lots = close_info["req_lots"]
         stage_type = close_info["stage_type"]
@@ -1132,23 +823,19 @@ class LiveMonitor:
         balance_str = f"{self._get_balance():+,.0f} NTD"
 
         if stage_type in ("SL", "SL1"):
-            stage_name = "停損出場" if stage_type == "SL" else "分批停損 (SL1)"
-            msg = (
-                f"🛑 <b>[SMC-MTF 平倉戰報 - {stage_name}]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"<b>交易標的</b>：{contract_label} ({self.preset})\n"
-                f"<b>交易方向</b>：{dir_label}\n"
-                f"<b>平倉時間</b>：{dt_str}\n"
-                f"<b>平倉原因</b>：{reason}\n\n"
-                f"<b>真實進場價</b>：<code>{int(round(entry_p))}</code>\n"
-                f"<b>真實平倉價</b>：<code>{int(round(exit_price))}</code>\n"
-                f"<b>平倉部位</b>：{req_lots} 口\n"
-                f"<b>本次盈虧</b>：<code>{net_pnl:+,.0f} NTD</code> ({net_pts:+.1f} 點)\n\n"
-                f"💰 <b>帳戶實時餘額</b>：<code>{balance_str}</code>"
+            self.notifier.send_sl_report(
+                stage_type=stage_type,
+                contract_label=contract_label,
+                preset=self.preset,
+                direction=pos["direction"],
+                reason=reason,
+                entry_p=entry_p,
+                exit_price=exit_price,
+                req_lots=req_lots,
+                net_pnl=net_pnl,
+                net_pts=net_pts,
+                balance_str=balance_str,
             )
-            logger.signal(f"平倉戰報 ({stage_name}): {net_pnl:+,.0f} NTD")
-            send_telegram_notification(msg, chat_id=TELEGRAM_SETTLEMENT_CHAT_ID)
-
             if stage_type == "SL1":
                 pos["pnl_stage1"] = pos.get("pnl_stage1", 0.0) + net_pnl
                 self._remove_closed_entry_basis(pos, entry_p, req_lots)
@@ -1158,19 +845,9 @@ class LiveMonitor:
                     remaining = max(0, int(pos.get("remaining_lots", pos.get("lots", self.order_lots))) - req_lots)
                 pos["remaining_lots"] = remaining
                 if remaining <= 0:
-                    if "pending_new_order" in pos:
-                        new_ord = pos.pop("pending_new_order")
-                        self.active_position = None
-                        self._dispatch_queued_order(new_ord, "接力開倉")
-                    else:
-                        self.active_position = None
+                    self._finish_or_dispatch_next(pos)
             else:
-                if "pending_new_order" in pos:
-                    new_ord = pos.pop("pending_new_order")
-                    self.active_position = None
-                    self._dispatch_queued_order(new_ord, "接力開倉")
-                else:
-                    self.active_position = None
+                self._finish_or_dispatch_next(pos)
 
         elif stage_type == "TP1":
             pos["pnl_stage1"] = pos.get("pnl_stage1", 0.0) + net_pnl
@@ -1188,54 +865,38 @@ class LiveMonitor:
             else:
                 status_line = "🛡️ <b>風控狀態</b>：實有部位已全數平倉結算\n"
 
-            msg = (
-                f"🎉 <b>[SMC-MTF 平倉戰報 - 部分停利]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"<b>交易標的</b>：{contract_label} ({self.preset})\n"
-                f"<b>交易方向</b>：{dir_label}\n"
-                f"<b>平倉時間</b>：{dt_str}\n"
-                f"<b>平倉原因</b>：{reason}\n\n"
-                f"<b>真實進場價</b>：<code>{int(round(entry_p))}</code>\n"
-                f"<b>真實平倉價</b>：<code>{int(round(exit_price))}</code>\n"
-                f"<b>平倉部位</b>：{req_lots} 口\n"
-                f"<b>本次盈虧</b>：<code>{net_pnl:+,.0f} NTD</code>\n\n"
-                f"{status_line}"
-                f"💰 <b>帳戶實時餘額</b>：<code>{balance_str}</code>"
+            self.notifier.send_tp1_report(
+                contract_label=contract_label,
+                preset=self.preset,
+                direction=pos["direction"],
+                reason=reason,
+                entry_p=entry_p,
+                exit_price=exit_price,
+                req_lots=req_lots,
+                net_pnl=net_pnl,
+                status_line=status_line,
+                balance_str=balance_str,
             )
-            logger.signal(f"平倉戰報 (TP1): {net_pnl:+,.0f} NTD")
-            send_telegram_notification(msg, chat_id=TELEGRAM_SETTLEMENT_CHAT_ID)
-
             if remaining <= 0:
-                if "pending_new_order" in pos:
-                    new_ord = pos.pop("pending_new_order")
-                    self.active_position = None
-                    self._dispatch_queued_order(new_ord, "接力開倉")
-                else:
-                    self.active_position = None
+                self._finish_or_dispatch_next(pos)
 
         elif stage_type in ("FINAL", "REVERSE"):
             tot_pnl = pos.get("pnl_stage1", 0.0) + net_pnl
-            msg = (
-                f"🎯 <b>[SMC-MTF 平倉戰報 - 最終結算]</b>\n"
-                f"━━━━━━━━━━━━━━━━━━\n"
-                f"<b>交易標的</b>：{contract_label} ({self.preset})\n"
-                f"<b>交易方向</b>：{dir_label}\n"
-                f"<b>平倉時間</b>：{dt_str}\n"
-                f"<b>平倉原因</b>：{reason}\n\n"
-                f"<b>真實進場價</b>：<code>{int(round(entry_p))}</code>\n"
-                f"<b>真實平倉價</b>：<code>{int(round(exit_price))}</code>\n"
-                f"<b>平倉部位</b>：{req_lots} 口\n"
-                f"<b>後半段損益</b>：<code>{net_pnl:+,.0f} NTD</code>\n\n"
-                f"🏆 <b>該單總損益</b>：<code>{tot_pnl:+,.0f} NTD</code>\n"
-                f"💰 <b>帳戶實時餘額</b>：<code>{balance_str}</code>"
+            self.notifier.send_final_report(
+                contract_label=contract_label,
+                preset=self.preset,
+                direction=pos["direction"],
+                reason=reason,
+                entry_p=entry_p,
+                exit_price=exit_price,
+                req_lots=req_lots,
+                net_pnl=net_pnl,
+                tot_pnl=tot_pnl,
+                balance_str=balance_str,
             )
-            logger.signal(f"平倉戰報 (最終): {tot_pnl:+,.0f} NTD")
-            send_telegram_notification(msg, chat_id=TELEGRAM_SETTLEMENT_CHAT_ID)
-
             if stage_type == "REVERSE" and "pending_reverse_order" in pos:
                 rev = pos.pop("pending_reverse_order")
-                if "pending_new_order" in pos:
-                    pos.pop("pending_new_order")
+                pos.pop("pending_new_order", None)
                 self.active_position = None
                 self._dispatch_queued_order(
                     rev, "反手開倉", default_lots=self.order_lots, default_level=self.min_signal_level
@@ -1246,6 +907,14 @@ class LiveMonitor:
                 self._dispatch_queued_order(new_ord, "接力開倉")
             else:
                 self.active_position = None
+
+    def _finish_or_dispatch_next(self, pos: Dict[str, Any]) -> None:
+        if "pending_new_order" in pos:
+            new_ord = pos.pop("pending_new_order")
+            self.active_position = None
+            self._dispatch_queued_order(new_ord, "接力開倉")
+        else:
+            self.active_position = None
 
     def _dispatch_queued_order(
         self, ord_info: Dict[str, Any], label: str, default_lots: Optional[int] = None, default_level: int = 1
@@ -1258,7 +927,7 @@ class LiveMonitor:
                 f"超過 {gap_limit:.0f} 點，放棄本次{label}。"
             )
             logger.warning(skip_msg)
-            send_telegram_notification(skip_msg, chat_id=TELEGRAM_SETTLEMENT_CHAT_ID)
+            self.notifier.send_settlement_alert(skip_msg)
             return
 
         eff_default_lots = default_lots if default_lots is not None else self.order_lots
@@ -1388,7 +1057,6 @@ class LiveMonitor:
                         "close": price,
                         "volume": vol,
                     }
-                    # 1. 每根 1M K 棒收線必定推進限價掛單計數與 1M 價格保護出場
                     self._advance_pending_order_1m(cb["ts"])
                     self._evaluate_price_exits(
                         high=float(cb["high"]),
@@ -1397,7 +1065,6 @@ class LiveMonitor:
                         is_tick=False,
                     )
 
-                    # 2. 嚴格防重繪：僅當剛收盤的 1M K 棒正式跨過 LTF (如 5M) 邊界時，才觸發多週期 SMC 結構訊號與反向出場
                     prev_ltf_bucket = self._ltf_bucket(cb["ts"], time_step)
                     curr_ltf_bucket = self._ltf_bucket(bar_ts, time_step)
                     if curr_ltf_bucket > prev_ltf_bucket:
@@ -1430,7 +1097,7 @@ class LiveMonitor:
             return
         if self.mode == "shioaji" and self.api is not None and pending.get("trade") is not None:
             try:
-                self.api.cancel_order(pending["trade"])
+                self.broker.cancel_order(pending["trade"])
             except Exception as e:
                 logger.warning(f"撤銷限價單失敗 ({reason}): {e}")
         logger.info(f"🗑️ [撤銷限價單] {pending['direction']} @ {pending['entry_price']:.1f} | 原因: {reason}")
@@ -1443,7 +1110,7 @@ class LiveMonitor:
         advance_pending_1m: bool = True,
         entry_exec_price: Optional[float] = None,
     ):
-        """合成已收盤 HTF (30M) 與 LTF (5M) K 線，執行無未來函數 SMC 偵測並對齊 Backtester 下單與風控。"""
+        """合成已收盤 HTF 與 LTF K 線，透過 engine.py 執行無未來函數 SMC 偵測並對齊 Backtester 下單與風控。"""
         with self._lock:
             if not self.history_1m:
                 return
@@ -1494,36 +1161,48 @@ class LiveMonitor:
             if trigger_actions:
                 self._check_position_settlement(last_bar)
 
-            has_signal = False
-            signal_level = 0
-            signal_direction: Optional[str] = None
-            signal_tg_name = ""
-            signal_str = f"{C_BOLD}無特殊信號{C_RESET}"
+            cisd_bull = bool(last_bar["cisd_bullish"])
+            cisd_bear = bool(last_bar["cisd_bearish"])
+            mss_bull = bool(last_bar["mss_bullish"])
+            mss_bear = bool(last_bar["mss_bearish"])
+            sweep_low_f = bool(last_bar["sweep_low"])
+            sweep_high_f = bool(last_bar["sweep_high"])
 
-            if last_bar["cisd_bullish"]:
-                signal_str = f"{C_GREEN}{C_BOLD}★★★ [價格交付改變] {self.ltf_minutes}M CISD Bullish 爆量突破對立 OB！{C_RESET}"
-                signal_tg_name = f"★★★ [{self.ltf_minutes}M CISD Bullish] 爆量突破 (多頭訊號)！"
-                has_signal, signal_level, signal_direction = True, 3, "LONG"
-            elif last_bar["cisd_bearish"]:
-                signal_str = f"{C_RED}{C_BOLD}★★★ [價格交付改變] {self.ltf_minutes}M CISD Bearish 爆量跌破對立 OB！{C_RESET}"
-                signal_tg_name = f"★★★ [{self.ltf_minutes}M CISD Bearish] 爆量跌破 (空頭訊號)！"
-                has_signal, signal_level, signal_direction = True, 3, "SHORT"
-            elif last_bar["mss_bullish"]:
-                signal_str = f"{C_GREEN}{C_BOLD}★★ [結構轉換] {self.ltf_minutes}M MSS Bullish 確立！{C_RESET}"
-                signal_tg_name = f"★★ [{self.ltf_minutes}M MSS Bullish] 結構轉多！"
-                has_signal, signal_level, signal_direction = True, 2, "LONG"
-            elif last_bar["mss_bearish"]:
-                signal_str = f"{C_RED}{C_BOLD}★★ [結構轉換] {self.ltf_minutes}M MSS Bearish 確立！{C_RESET}"
-                signal_tg_name = f"★★ [{self.ltf_minutes}M MSS Bearish] 結構轉空！"
-                has_signal, signal_level, signal_direction = True, 2, "SHORT"
-            elif last_bar["sweep_low"]:
-                signal_str = f"{C_GREEN}{C_BOLD}★ [流動性掠奪] {self.ltf_minutes}M Sweep Low 形成！(買方防守){C_RESET}"
-                signal_tg_name = f"★ [{self.ltf_minutes}M Sweep Low] 買方防守 (多頭訊號)！"
-                has_signal, signal_level, signal_direction = True, 1, "LONG"
-            elif last_bar["sweep_high"]:
-                signal_str = f"{C_RED}{C_BOLD}★ [流動性掠奪] {self.ltf_minutes}M Sweep High 形成！(賣方防守){C_RESET}"
-                signal_tg_name = f"★ [{self.ltf_minutes}M Sweep High] 賣方防守 (空頭訊號)！"
-                has_signal, signal_level, signal_direction = True, 1, "SHORT"
+            disp_dir, _, disp_key = display_signal(
+                cisd_bull, cisd_bear, mss_bull, mss_bear, sweep_low_f, sweep_high_f
+            )
+            disp_styles = {
+                "CISD_BULL": (
+                    f"{C_GREEN}{C_BOLD}★★★ [價格交付改變] {self.ltf_minutes}M CISD Bullish 爆量突破對立 OB！{C_RESET}",
+                    f"★★★ [{self.ltf_minutes}M CISD Bullish] 爆量突破 (多頭訊號)！",
+                ),
+                "CISD_BEAR": (
+                    f"{C_RED}{C_BOLD}★★★ [價格交付改變] {self.ltf_minutes}M CISD Bearish 爆量跌破對立 OB！{C_RESET}",
+                    f"★★★ [{self.ltf_minutes}M CISD Bearish] 爆量跌破 (空頭訊號)！",
+                ),
+                "MSS_BULL": (
+                    f"{C_GREEN}{C_BOLD}★★ [結構轉換] {self.ltf_minutes}M MSS Bullish 確立！{C_RESET}",
+                    f"★★ [{self.ltf_minutes}M MSS Bullish] 結構轉多！",
+                ),
+                "MSS_BEAR": (
+                    f"{C_RED}{C_BOLD}★★ [結構轉換] {self.ltf_minutes}M MSS Bearish 確立！{C_RESET}",
+                    f"★★ [{self.ltf_minutes}M MSS Bearish] 結構轉空！",
+                ),
+                "SWEEP_LOW": (
+                    f"{C_GREEN}{C_BOLD}★ [流動性掠奪] {self.ltf_minutes}M Sweep Low 形成！(買方防守){C_RESET}",
+                    f"★ [{self.ltf_minutes}M Sweep Low] 買方防守 (多頭訊號)！",
+                ),
+                "SWEEP_HIGH": (
+                    f"{C_RED}{C_BOLD}★ [流動性掠奪] {self.ltf_minutes}M Sweep High 形成！(賣方防守){C_RESET}",
+                    f"★ [{self.ltf_minutes}M Sweep High] 賣方防守 (空頭訊號)！",
+                ),
+            }
+            if disp_key is not None:
+                signal_str, _ = disp_styles[disp_key]
+                has_any_signal = True
+            else:
+                signal_str = f"{C_BOLD}無特殊信號{C_RESET}"
+                has_any_signal = False
 
             bull_ob = (
                 f"[{last_bar['bullish_ob_low']:.1f} - {last_bar['bullish_ob_high']:.1f}]"
@@ -1545,49 +1224,47 @@ class LiveMonitor:
             logger.info(f"       多頭 OB  : {C_GREEN}{bull_ob}{C_RESET} | 空頭 OB  : {C_RED}{bear_ob}{C_RESET}")
             logger.info("-" * 70)
 
-            if has_signal and not trigger_actions:
+            signal_direction, signal_level = aligned_entry_signal(
+                trend_htf, cisd_bull, cisd_bear, mss_bull, mss_bear, sweep_low_f, sweep_high_f
+            )
+            has_signal = signal_direction is not None
+
+            if (has_any_signal or has_signal) and not trigger_actions:
                 logger.info("       （初始結構運算偵測到訊號條件，使用歷史快取故略過下單）")
                 return
 
-            if not (has_signal and trigger_actions):
+            if not trigger_actions:
                 return
 
-            is_bullish_signal = signal_direction == "LONG"
-            is_bearish_signal = signal_direction == "SHORT"
-            htf_aligned = (is_bullish_signal and trend_htf == "BULLISH") or (
-                is_bearish_signal and trend_htf == "BEARISH"
-            )
-
-            if not htf_aligned:
-                logger.info(
-                    f"       🚫 [訊號過濾] {self.htf_minutes}M 大趨勢未對齊 (trend={trend_htf})，{signal_direction} 訊號略過"
-                )
+            if not has_signal:
+                if has_any_signal and disp_dir is not None:
+                    logger.info(
+                        f"       🚫 [訊號過濾] {self.htf_minutes}M 大趨勢未對齊 (trend={trend_htf})，{disp_dir} 訊號略過"
+                    )
                 return
 
-            # 對手方向掛單撤銷（對齊 Backtester._process_runner_and_reverse）
+            aligned_key_map = {
+                ("LONG", 3): "CISD_BULL",
+                ("LONG", 2): "MSS_BULL",
+                ("LONG", 1): "SWEEP_LOW",
+                ("SHORT", 3): "CISD_BEAR",
+                ("SHORT", 2): "MSS_BEAR",
+                ("SHORT", 1): "SWEEP_HIGH",
+            }
+            signal_tg_name = disp_styles[aligned_key_map[(signal_direction, signal_level)]][1]
+
             if self.pending_entry_order is not None and self.pending_entry_order["direction"] != signal_direction:
                 self._cancel_pending_entry_order(f"出現反向 {self.htf_minutes}M 對齊訊號")
 
-            # 檢查新開倉／反手新倉之環境過濾條件（ISQ、進場窗、休市前最後一根 LTF、波動率、最低星級）
-            can_open_new = True
-            block_reason = ""
-            if self.isq_mode and (self.isq_start_sec <= bar_sec <= self.isq_end_sec):
-                can_open_new = False
-                block_reason = f"當沖強平時段 ({INTRADAY_EXIT_START}-{INTRADAY_EXIT_END})"
-            elif self.time_filter and not (self.entry_start_sec <= bar_sec <= self.entry_end_sec):
-                can_open_new = False
-                block_reason = f"非進場時段 ({ENTRY_WINDOW_START}-{ENTRY_WINDOW_END})"
-            elif self.skip_session_end and is_session_closing_bar(last_1m_ts, self.ltf_minutes):
-                can_open_new = False
-                block_reason = f"休市前最後一根 {self.ltf_minutes}M K 棒 (skip_session_end)"
-            elif not bool(last_bar.get("is_volatile", True)):
-                can_open_new = False
-                block_reason = "波動率不足 (is_volatile=False)"
-            elif signal_level < self.min_signal_level:
-                can_open_new = False
-                block_reason = f"訊號星級 ({signal_level}★) 低於門檻 min_signal_level={self.min_signal_level}★"
+            block_reason = entry_block_reason(
+                self.rule_cfg,
+                bar_sec,
+                is_session_closing_bar(last_1m_ts, self.ltf_minutes),
+                bool(last_bar.get("is_volatile", True)),
+                signal_level,
+            )
+            can_open_new = block_reason is None
 
-            # 若當下持有反向部位且出現 HTF 對齊反向訊號，即使本棒不可新開倉（如休市前最後一根），仍須先平掉舊倉對齊 Backtester
             pos = self.active_position
             if not can_open_new:
                 if (
@@ -1606,6 +1283,7 @@ class LiveMonitor:
                 return
 
             dt_str = last_1m_ts.strftime("%Y-%m-%d %H:%M:%S")
+            is_bullish_signal = signal_direction == "LONG"
             if is_bullish_signal:
                 ob_low = last_bar["bullish_ob_low"]
                 ob_high = last_bar["bullish_ob_high"]
@@ -1717,19 +1395,16 @@ class LiveMonitor:
                 )
             else:
                 pure_signal_text += f"💡 {dir_label}：{e_int} | SL：{sl_int} | {tp_label}：{tp_int}"
-            send_telegram_notification(pure_signal_text, chat_id=TELEGRAM_SIGNAL_CHAT_ID)
+            self.notifier.send_signal_alert(pure_signal_text)
 
-            is_closing = False
-            if pos and "pending_close" in pos:
-                if pos["pending_close"]["stage_type"] in ("SL", "FINAL", "REVERSE"):
-                    is_closing = True
+            is_closing = bool(pos and "pending_close" in pos and pos["pending_close"]["stage_type"] in ("SL", "FINAL", "REVERSE"))
 
             if pos is None or is_closing:
                 gap_limit = float(getattr(_cfg, "MAX_GAP_FILTER_POINTS", MAX_GAP_FILTER_POINTS))
                 if self.entry_mode == "market" and abs(price - entry_price) > gap_limit:
                     skip_msg = f"⏸️ [極端跳空過濾] 現價 {p_int} 距離委託價過遠（>{gap_limit:.0f}點），略過下單。"
                     logger.info(skip_msg)
-                    send_telegram_notification(skip_msg, chat_id=TELEGRAM_SETTLEMENT_CHAT_ID)
+                    self.notifier.send_settlement_alert(skip_msg)
                     return
 
                 if is_closing:
@@ -1799,7 +1474,6 @@ class LiveMonitor:
                     )
                 return
 
-            # 反向覆蓋：對齊 Backtester，任何達到 min_signal_level 的 HTF 對齊反向訊號皆觸發平倉反手（包含 5M 1★ Sweep！）
             if signal_level >= self.min_signal_level:
                 self._reverse_position(
                     direction,
@@ -1886,21 +1560,16 @@ class LiveMonitor:
             try:
                 act = sj.Action.Buy if direction == "LONG" else sj.Action.Sell
                 use_limit = self.entry_mode == "limit"
-                order = self.api.Order(
+                order = self.broker.build_order(
                     action=act,
-                    price=int(round(entry_price)) if use_limit else 0,
                     quantity=add_lots,
-                    order_type=sj.OrderType.ROD,
-                    price_type=(
-                        (sj.FuturesPriceType.LMT if use_limit else sj.FuturesPriceType.MKT)
-                        if hasattr(sj, "FuturesPriceType")
-                        else (sj.StockPriceType.LMT if use_limit else sj.StockPriceType.MKT)
-                    ),
+                    price=int(round(entry_price)) if use_limit else 0,
+                    use_limit=use_limit,
                 )
                 trade = self._place_shioaji_order_with_retry(order, purpose="加碼單")
                 if pos.get("pending_addon") is not None:
                     pos["pending_addon"]["trade"] = trade
-                    pos["pending_addon"]["ordno"] = self._extract_trade_id(trade)
+                    pos["pending_addon"]["ordno"] = extract_trade_id(trade)
             except Exception as e:
                 snap = pos.pop("_pre_addon_snapshot", None)
                 pos.pop("pending_addon", None)
@@ -2017,17 +1686,13 @@ class LiveMonitor:
                 return
             try:
                 act = sj.Action.Buy if direction == "LONG" else sj.Action.Sell
-                order = self.api.Order(
-                    action=act,
-                    price=e_int,
-                    quantity=eff_lots,
-                    order_type=sj.OrderType.ROD,
-                    price_type=sj.FuturesPriceType.LMT if hasattr(sj, "FuturesPriceType") else sj.StockPriceType.LMT,
+                order = self.broker.build_order(
+                    action=act, quantity=eff_lots, price=e_int, use_limit=True
                 )
                 trade = self._place_shioaji_order_with_retry(order, purpose="限價進場單")
                 if self.pending_entry_order is not None:
                     self.pending_entry_order["trade"] = trade
-                    self.pending_entry_order["ordno"] = self._extract_trade_id(trade)
+                    self.pending_entry_order["ordno"] = extract_trade_id(trade)
                 logger.signal(f"✅ [Shioaji 限價進場委託已送出 @ {e_int}] 等待成交回報...")
             except Exception as e:
                 if self.pending_entry_order is pos_data:
@@ -2040,17 +1705,13 @@ class LiveMonitor:
         if self.mode == "shioaji" and self.api is not None and self.contract is not None:
             try:
                 act = sj.Action.Buy if direction == "LONG" else sj.Action.Sell
-                order = self.api.Order(
-                    action=act,
-                    price=0,
-                    quantity=eff_lots,
-                    order_type=sj.OrderType.ROD,
-                    price_type=sj.FuturesPriceType.MKT if hasattr(sj, "FuturesPriceType") else sj.StockPriceType.MKT,
+                order = self.broker.build_order(
+                    action=act, quantity=eff_lots, price=0, use_limit=False
                 )
                 trade = self._place_shioaji_order_with_retry(order, purpose="市價進場單")
                 if self.active_position is pos_data:
                     pos_data["entry_trade"] = trade
-                    pos_data["entry_ordno"] = self._extract_trade_id(trade)
+                    pos_data["entry_ordno"] = extract_trade_id(trade)
                 logger.signal("✅ [Shioaji 市價進場委託已送出] 等待成交回報...")
             except Exception as e:
                 if self.active_position is pos_data and pos_data.get("entry_filled_lots", 0) == 0:
@@ -2067,24 +1728,22 @@ class LiveMonitor:
             self._on_order_callback(deal_state, msg)
 
     def _calc_pnl(self, entry_price: float, exit_price: float, direction: str, lots: int) -> Tuple[float, float]:
-        point_value = float(self.point_value)
-        tax_rate = float(self.tax_rate)
-        commission_per_side = float(self.commission)
-
-        dir_mult = 1 if direction == "LONG" else -1
         slippage_pts = (
             0.0
             if (self.mode == "shioaji" and self.api is not None and self.contract is not None)
             else ROUNDTRIP_SLIPPAGE_PTS
         )
-        net_pts = (exit_price - entry_price) * dir_mult - slippage_pts
-        tax_cost = (
-            round(entry_price * point_value * lots * tax_rate)
-            + round(exit_price * point_value * lots * tax_rate)
-        ) if tax_rate > 0 else 0.0
-        commission_cost = 2.0 * commission_per_side * lots
-        net_pnl = net_pts * point_value * lots - commission_cost - tax_cost
-        return net_pts, net_pnl
+        res = calculate_futures_pnl(
+            entry_price=float(entry_price),
+            exit_price=float(exit_price),
+            direction=direction,
+            lots=int(lots),
+            point_value=float(self.point_value),
+            roundtrip_slippage_points=slippage_pts,
+            commission_per_side=float(self.commission),
+            tax_rate=float(self.tax_rate),
+        )
+        return res["net_points"], res["net_pnl"]
 
     @staticmethod
     def _remove_closed_entry_basis(pos: dict, entry_price: float, closed_lots: int) -> None:
@@ -2094,60 +1753,6 @@ class LiveMonitor:
         pos["entry_fill_value"] = fill_value
         if filled_lots:
             pos["real_entry_price"] = fill_value / filled_lots
-
-    def _init_balance_file(self):
-        with self._lock:
-            try:
-                os.makedirs(os.path.dirname(self.balance_file), exist_ok=True)
-                if not os.path.exists(self.balance_file):
-                    self._atomic_write_json(self.balance_file, {"equity": 0.0, "last_update": ""})
-                    logger.info(f"已建立獨立餘額檔 ({os.path.basename(self.balance_file)})，初始值 0")
-                else:
-                    with open(self.balance_file, "r", encoding="utf-8") as f:
-                        json.load(f)
-            except Exception as e:
-                logger.error(f"檢查/初始化餘額檔失敗 ({self.balance_file})，保留原檔不歸零: {e}")
-
-    @staticmethod
-    def _atomic_write_json(path: str, data: Dict[str, Any]) -> None:
-        parent = os.path.dirname(os.path.abspath(path))
-        os.makedirs(parent, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(prefix=".bal_", suffix=".tmp", dir=parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, path)
-        except Exception:
-            try:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
-
-    def _get_balance(self) -> float:
-        with self._lock:
-            if not os.path.exists(self.balance_file):
-                return 0.0
-            with open(self.balance_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return float(data.get("equity", 0.0))
-
-    def _update_balance(self, pnl: float):
-        with self._lock:
-            try:
-                current = self._get_balance()
-            except Exception as e:
-                logger.error(f"❌ 讀取餘額檔失敗，中止寫入以保護歷史餘額不被歸零 ({e})")
-                return
-            new_balance = current + pnl
-            self._atomic_write_json(
-                self.balance_file,
-                {"equity": new_balance, "last_update": datetime.datetime.now().isoformat()},
-            )
-            logger.info(f"餘額更新: {current:+,.0f} -> {new_balance:+,.0f} NTD (本次 {pnl:+,.0f})")
 
     def _send_close_order(self, lots: int, stage_type: str, reason: str) -> bool:
         pos = self.active_position
@@ -2159,7 +1764,7 @@ class LiveMonitor:
             if filled_lots <= 0:
                 if pos.get("entry_trade") is not None and self.api is not None:
                     try:
-                        self.api.cancel_order(pos["entry_trade"])
+                        self.broker.cancel_order(pos["entry_trade"])
                     except Exception:
                         pass
                 logger.warning(f"⚠️ 進場單尚未成交任何口數，取消委託並清除本地部位，不送平倉單 ({reason})")
@@ -2178,14 +1783,14 @@ class LiveMonitor:
                 and self.api is not None
             ):
                 try:
-                    self.api.cancel_order(pos["entry_trade"])
+                    self.broker.cancel_order(pos["entry_trade"])
                 except Exception:
                     pass
             addon_info = pos.get("pending_addon")
             if addon_info is not None:
                 if addon_info.get("trade") is not None and self.api is not None:
                     try:
-                        self.api.cancel_order(addon_info["trade"])
+                        self.broker.cancel_order(addon_info["trade"])
                     except Exception as e:
                         logger.warning(f"撤銷在途加碼委託失敗 ({reason}): {e}")
                 if addon_info.get("ordno"):
@@ -2207,16 +1812,12 @@ class LiveMonitor:
         if self.mode == "shioaji" and self.api is not None and self.contract is not None:
             try:
                 act = sj.Action.Sell if pos["direction"] == "LONG" else sj.Action.Buy
-                order = self.api.Order(
-                    action=act,
-                    price=0,
-                    quantity=lots,
-                    order_type=sj.OrderType.ROD,
-                    price_type=sj.FuturesPriceType.MKT if hasattr(sj, "FuturesPriceType") else sj.StockPriceType.MKT,
+                order = self.broker.build_order(
+                    action=act, quantity=lots, price=0, use_limit=False
                 )
                 trade = self._place_shioaji_order_with_retry(order, purpose="平倉單")
                 if "pending_close" in pos:
-                    pos["pending_close"]["ordno"] = self._extract_trade_id(trade)
+                    pos["pending_close"]["ordno"] = extract_trade_id(trade)
                 logger.signal(f"✅ [Shioaji 平倉委託已送出] 等待成交回報... (原因: {reason})")
                 return True
             except Exception as e:
@@ -2224,9 +1825,8 @@ class LiveMonitor:
                 if stage_type == "SL1":
                     pos["sl1_hit"] = False
                 logger.error(f"❌ [Shioaji 平倉單下單失敗]: {e}")
-                send_telegram_notification(
-                    f"🚨 <b>[Shioaji 平倉委託失敗警報]</b>\n原因：{reason}\n錯誤：<code>{e}</code>",
-                    chat_id=TELEGRAM_SETTLEMENT_CHAT_ID,
+                self.notifier.send_settlement_alert(
+                    f"🚨 <b>[Shioaji 平倉委託失敗警報]</b>\n原因：{reason}\n錯誤：<code>{e}</code>"
                 )
                 return False
         else:
@@ -2290,7 +1890,7 @@ class LiveMonitor:
                 return True
 
         total_lots = filled_lots if use_filled else int(pos.get("lots", self.order_lots))
-        is_long = pos["direction"] == "LONG"
+        direction = pos["direction"]
 
         if pos["stage"] == 1:
             has_sl2 = (
@@ -2303,10 +1903,9 @@ class LiveMonitor:
             )
 
             if not pos.get("sl1_hit", False):
-                is_sl_hit = (low <= pos["sl"]) if is_long else (high >= pos["sl"])
-                if is_sl_hit:
+                if _engine_stop_hit_range(direction, pos["sl"], high, low):
                     is_sl2_also_hit = (
-                        ((low <= pos["sl2"]) if is_long else (high >= pos["sl2"]))
+                        _engine_stop_hit_range(direction, pos["sl2"], high, low)
                         if has_distinct_sl2
                         else True
                     )
@@ -2326,17 +1925,14 @@ class LiveMonitor:
                     self._send_close_order(total_lots, "SL", reason)
                     return True
             else:
-                if has_sl2:
-                    is_sl2_hit = (low <= pos["sl2"]) if is_long else (high >= pos["sl2"])
-                    if is_sl2_hit:
-                        remain_lots = int(pos.get("remaining_lots", total_lots - math.ceil(total_lots / 2)))
-                        if remain_lots > 0:
-                            self._send_close_order(remain_lots, "FINAL", "🛑 觸及 SL2 停損價 (最終停損)")
-                        return True
+                if has_sl2 and _engine_stop_hit_range(direction, pos["sl2"], high, low):
+                    remain_lots = int(pos.get("remaining_lots", total_lots - math.ceil(total_lots / 2)))
+                    if remain_lots > 0:
+                        self._send_close_order(remain_lots, "FINAL", "🛑 觸及 SL2 停損價 (最終停損)")
+                    return True
 
             if self.tp_mode == "two_stage":
-                is_tp1_hit = (high >= pos["tp1"]) if is_long else (low <= pos["tp1"])
-                if is_tp1_hit:
+                if _engine_target_hit_range(direction, pos["tp1"], high, low):
                     if pos.get("sl1_hit", False):
                         remain_lots = int(pos.get("remaining_lots", total_lots - math.ceil(total_lots / 2)))
                         if remain_lots > 0:
@@ -2352,8 +1948,7 @@ class LiveMonitor:
                 tp_target = pos.get("tp2", pos["tp1"])
                 if pd.isna(tp_target):
                     tp_target = pos["tp1"]
-                is_tp_hit = (high >= tp_target) if is_long else (low <= tp_target)
-                if is_tp_hit:
+                if _engine_target_hit_range(direction, tp_target, high, low):
                     remain_lots = int(pos.get("remaining_lots", total_lots))
                     if remain_lots > 0:
                         self._send_close_order(remain_lots, "FINAL", "🎯 觸及單一停利目標 (全平)")
@@ -2361,8 +1956,7 @@ class LiveMonitor:
             return True
 
         if pos["stage"] == 2 and self.tp_mode == "two_stage":
-            is_be_hit = (low <= pos["sl"]) if is_long else (high >= pos["sl"])
-            if is_be_hit:
+            if _engine_stop_hit_range(direction, pos["sl"], high, low):
                 remain_lots = int(pos.get("remaining_lots", total_lots - math.ceil(total_lots / 2)))
                 if remain_lots > 0:
                     self._send_close_order(remain_lots, "FINAL", "🛑 觸及進場保本價")
@@ -2390,22 +1984,20 @@ class LiveMonitor:
 
         total_lots = int(pos.get("lots", self.order_lots))
         if pos["stage"] == 2 and self.tp_mode == "two_stage":
+            is_bull_any, is_bear_any = runner_reverse_flags(
+                bool(last_ltf_bar.get("cisd_bullish", False)),
+                bool(last_ltf_bar.get("cisd_bearish", False)),
+                bool(last_ltf_bar["mss_bullish"]),
+                bool(last_ltf_bar["mss_bearish"]),
+                bool(last_ltf_bar["sweep_low"]),
+                bool(last_ltf_bar["sweep_high"]),
+            )
             closed = False
             reason = ""
-            if pos["direction"] == "LONG":
-                if (
-                    bool(last_ltf_bar["mss_bearish"])
-                    or bool(last_ltf_bar.get("cisd_bearish", False))
-                    or bool(last_ltf_bar["sweep_high"])
-                ):
-                    reason, closed = f"🚨 檢測到反向空頭 {self.ltf_minutes}M SMC 訊號", True
-            else:
-                if (
-                    bool(last_ltf_bar["mss_bullish"])
-                    or bool(last_ltf_bar.get("cisd_bullish", False))
-                    or bool(last_ltf_bar["sweep_low"])
-                ):
-                    reason, closed = f"🚨 檢測到反向多頭 {self.ltf_minutes}M SMC 訊號", True
+            if pos["direction"] == "LONG" and is_bear_any:
+                reason, closed = f"🚨 檢測到反向空頭 {self.ltf_minutes}M SMC 訊號", True
+            elif pos["direction"] == "SHORT" and is_bull_any:
+                reason, closed = f"🚨 檢測到反向多頭 {self.ltf_minutes}M SMC 訊號", True
 
             if closed:
                 remain_lots = int(pos.get("remaining_lots", total_lots - math.ceil(total_lots / 2)))

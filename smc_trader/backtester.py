@@ -4,7 +4,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-import smc_trader.config as _cfg
 from smc_trader.config import (
     COMMISSION_FEE,
     DEFAULT_PRESET,
@@ -20,7 +19,15 @@ from smc_trader.config import (
     SLIPPAGE_POINTS,
     get_preset_config,
 )
-from smc_trader.risk import compute_sl_tp_levels
+from smc_trader.engine import (
+    EngineRuleConfig,
+    aligned_entry_signal,
+    entry_block_reason,
+    runner_reverse_flags,
+    stop_hit as _engine_stop_hit,
+    target_hit as _engine_target_hit,
+)
+from smc_trader.risk import calculate_futures_pnl, compute_sl_tp_levels
 
 
 class Backtester:
@@ -132,6 +139,25 @@ class Backtester:
         end_h, end_m = map(int, ENTRY_WINDOW_END.split(":"))
         self.entry_start_sec = (start_h * 60 + start_m) * 60
         self.entry_end_sec = (end_h * 60 + end_m) * 60
+        self.rule_cfg = EngineRuleConfig(
+            htf_minutes=self.htf_minutes,
+            ltf_minutes=self.ltf_minutes,
+            entry_mode=self.entry_mode,
+            sl_mode=self.sl_mode,
+            tp_mode=self.tp_mode,
+            isq_mode=self.isq_mode,
+            time_filter=self.time_filter,
+            skip_session_end=bool(pcfg["skip_session_end"]),
+            min_signal_level=self.min_signal_level,
+            isq_start_sec=self.isq_start_sec,
+            isq_end_sec=self.isq_end_sec,
+            entry_start_sec=self.entry_start_sec,
+            entry_end_sec=self.entry_end_sec,
+            entry_window_start=ENTRY_WINDOW_START,
+            entry_window_end=ENTRY_WINDOW_END,
+            intraday_exit_start=INTRADAY_EXIT_START,
+            intraday_exit_end=INTRADAY_EXIT_END,
+        )
         self.reset()
 
     def reset(self) -> None:
@@ -153,16 +179,22 @@ class Backtester:
         if lots == 0:
             return 0
 
-        direction_multiplier = 1 if pos["direction"] == "LONG" else -1
-        gross_points = (price - pos["entry_price"]) * direction_multiplier
-        net_points = gross_points - 2.0 * self.slippage
-        commission_cost = 2.0 * self.commission * lots
-        tax_cost = (
-            round(pos["entry_price"] * self.point_value * lots * self.tax_rate)
-            + round(price * self.point_value * lots * self.tax_rate)
-        ) if self.tax_rate > 0 else 0.0
-        trading_cost = commission_cost + tax_cost
-        pnl = net_points * self.point_value * lots - trading_cost
+        pnl_res = calculate_futures_pnl(
+            entry_price=pos["entry_price"],
+            exit_price=price,
+            direction=pos["direction"],
+            lots=lots,
+            point_value=self.point_value,
+            roundtrip_slippage_points=2.0 * self.slippage,
+            commission_per_side=self.commission,
+            tax_rate=self.tax_rate,
+        )
+        gross_points = pnl_res["gross_points"]
+        net_points = pnl_res["net_points"]
+        commission_cost = pnl_res["commission_cost"]
+        tax_cost = pnl_res["tax_cost"]
+        trading_cost = pnl_res["trading_cost"]
+        pnl = pnl_res["net_pnl"]
         self.balance += pnl
 
         risk_points = abs(pos["entry_price"] - pos.get("initial_sl", pos["sl1"]))
@@ -225,16 +257,13 @@ class Backtester:
         if pos["qty"] <= 0:
             return
 
-        is_long = pos["direction"] == "LONG"
-        stop_hit = (lambda level: price <= level) if is_long else (lambda level: price >= level)
-        target_hit = (lambda level: price >= level) if is_long else (lambda level: price <= level)
-
+        direction = pos["direction"]
         final_stop = self._final_stop_price(pos)
-        if stop_hit(final_stop):
+        if _engine_stop_hit(direction, final_stop, price):
             self._close_qty(pos, price, pos["qty"], "SL_Full", ts)
             return
 
-        if self.sl_mode == "two_stage" and pos["stage_sl"] == 1 and stop_hit(pos["sl1"]):
+        if self.sl_mode == "two_stage" and pos["stage_sl"] == 1 and _engine_stop_hit(direction, pos["sl1"], price):
             close_lots = self._first_stage_lots(pos)
             if close_lots >= pos["qty"]:
                 self._close_qty(pos, price, pos["qty"], "SL_Full", ts)
@@ -245,7 +274,7 @@ class Backtester:
         if pos["qty"] <= 0:
             return
 
-        if self.tp_mode == "two_stage" and pos["stage_tp"] == 1 and target_hit(pos["tp1"]):
+        if self.tp_mode == "two_stage" and pos["stage_tp"] == 1 and _engine_target_hit(direction, pos["tp1"], price):
             close_lots = self._first_stage_lots(pos)
             if close_lots >= pos["qty"]:
                 self._close_qty(pos, price, pos["qty"], "TP_Full", ts)
@@ -255,7 +284,7 @@ class Backtester:
             pos["stage_sl"] = 2
             pos["sl1"] = pos["entry_price"]
             pos["sl2"] = pos["entry_price"]
-        elif self.tp_mode == "single" and target_hit(pos["tp2"]):
+        elif self.tp_mode == "single" and _engine_target_hit(direction, pos["tp2"], price):
             self._close_qty(pos, price, pos["qty"], "TP_Full", ts)
 
     def _position_event_levels(self, pos: Dict[str, Any], start: float, end: float) -> List[float]:
@@ -587,10 +616,6 @@ class Backtester:
             if "is_volatile" in df_1m
             else np.ones(n, dtype=bool)
         )
-        is_1m_bearish = mss_bearish | cisd_bearish | sweep_high
-        is_1m_bullish = mss_bullish | cisd_bullish | sweep_low
-        bearish_entry = (trend_5m == "BEARISH") & is_1m_bearish
-        bullish_entry = (trend_5m == "BULLISH") & is_1m_bullish
 
         def numeric_column(name: str) -> np.ndarray:
             return df_1m.get(name, pd.Series(np.nan, index=df_1m.index)).to_numpy()
@@ -623,34 +648,35 @@ class Backtester:
                 continue
 
             self._process_bar_path(open_arr[i], high_arr[i], low_arr[i], close_arr[i], ts)
+
+            cb_i, cr_i = cisd_bullish[i], cisd_bearish[i]
+            mb_i, mr_i = mss_bullish[i], mss_bearish[i]
+            sl_i, sh_i = sweep_low[i], sweep_high[i]
+            is_bull_any_i, is_bear_any_i = runner_reverse_flags(cb_i, cr_i, mb_i, mr_i, sl_i, sh_i)
+            direction, signal_level = aligned_entry_signal(
+                trend_5m[i], cb_i, cr_i, mb_i, mr_i, sl_i, sh_i
+            )
             self._process_runner_and_reverse(
                 close_arr[i],
                 ts,
-                is_1m_bearish[i],
-                is_1m_bullish[i],
-                bearish_entry[i],
-                bullish_entry[i],
+                is_bear_any_i,
+                is_bull_any_i,
+                direction == "SHORT",
+                direction == "LONG",
             )
 
-            if (
-                i == n - 1
-                or (
-                    self.time_filter
-                    and not (self.entry_start_sec <= bar_sec <= self.entry_end_sec)
-                )
-                or not is_volatile[i]
-            ):
+            if i == n - 1 or direction is None:
                 continue
-
-            direction: Optional[str] = None
-            signal_level = 0
-            if bullish_entry[i]:
-                direction = "LONG"
-                signal_level = 3 if cisd_bullish[i] else (2 if mss_bullish[i] else 1)
-            elif bearish_entry[i]:
-                direction = "SHORT"
-                signal_level = 3 if cisd_bearish[i] else (2 if mss_bearish[i] else 1)
-            if direction is None or signal_level < self.min_signal_level:
+            if (
+                entry_block_reason(
+                    self.rule_cfg,
+                    int(bar_sec),
+                    False,
+                    bool(is_volatile[i]),
+                    signal_level,
+                )
+                is not None
+            ):
                 continue
 
             is_addon = False

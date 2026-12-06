@@ -17,7 +17,7 @@ from smc_trader.data_provider import (
     resample_timeframe,
     resolve_shioaji_contract,
 )
-from smc_trader.risk import compute_sl_tp_levels, resolve_sl_bounds
+from smc_trader.risk import calculate_futures_pnl, compute_sl_tp_levels, resolve_sl_bounds
 from smc_trader.smc_detector import SMCDetector
 
 
@@ -184,6 +184,25 @@ class TestMultiTimeframeResampleAndDetector(unittest.TestCase):
         api_only_txf = SimpleNamespace(Contracts=SimpleNamespace(Futures={"TXF": {"TXFR1": txf}}))
         self.assertIsNone(resolve_shioaji_contract(api_only_txf, "MXFR1"))
         self.assertIsNone(resolve_shioaji_contract(api_only_txf, "TMFR1"))
+
+    def test_calculate_futures_pnl_matches_commission_tax_and_slippage(self):
+        # 2 lots MXFR1 LONG 30000 -> 30100: gross=+100, roundtrip slip=4 -> net=96 pts
+        # gross_ntd = 96*50*2 = 9600; comm = 2*20*2 = 80; tax = round(60) + round(60.2) = 120 -> 9400
+        res = calculate_futures_pnl(
+            entry_price=30000.0,
+            exit_price=30100.0,
+            direction="LONG",
+            lots=2,
+            point_value=50.0,
+            roundtrip_slippage_points=4.0,
+            commission_per_side=20.0,
+            tax_rate=0.00002,
+        )
+        self.assertEqual(res["gross_points"], 100.0)
+        self.assertEqual(res["net_points"], 96.0)
+        self.assertEqual(res["commission_cost"], 80.0)
+        self.assertEqual(res["tax_cost"], 120.0)
+        self.assertEqual(res["net_pnl"], 9400.0)
 
 
 if __name__ == "__main__":
