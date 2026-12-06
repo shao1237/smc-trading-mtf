@@ -168,13 +168,25 @@ def is_session_closing_bar(ts: Any, ltf_minutes: int = 5) -> bool:
 
 
 def resample_timeframe(
-    df_1m: pd.DataFrame, minutes: int, include_last_1m_ts: bool = True
+    df_1m: pd.DataFrame,
+    minutes: int,
+    include_last_1m_ts: bool = True,
+    session_anchored: bool = False,
 ) -> pd.DataFrame:
-    """將 1M K 棒依日夜盤與缺口分段合成任意 N 分鐘 K 棒，並記錄每根內最後一筆 1M 時間戳 last_1m_ts。"""
+    """將 1M K 棒依日夜盤與缺口分段合成任意 N 分鐘 K 棒，並記錄每根內最後一筆 1M 時間戳 last_1m_ts。
+
+    當 session_anchored=True 時：
+    - 以各盤開盤起算整分切棒（例如日盤 60M 為 08:45, 09:45, 10:45, 11:45, 12:45），
+      避免 08:45~08:59 被切出碎棒並被誤判為夜盤；
+    - 支援 minutes=1440 (1D 交易日) 合成「夜盤 15:00 + 次日日盤 08:45~13:44」；
+    - 額外輸出確定收盤時刻 bar_close_ts，確保無未來函數對齊。
+    """
     if df_1m is None or df_1m.empty:
         cols = ["ts", "open", "high", "low", "close", "volume"]
         if include_last_1m_ts:
             cols.append("last_1m_ts")
+        if session_anchored:
+            cols.append("bar_close_ts")
         return pd.DataFrame(columns=cols)
 
     df_norm = normalize_1m_timestamps(df_1m)
@@ -196,12 +208,16 @@ def resample_timeframe(
         cols = ["ts", "open", "high", "low", "close", "volume"]
         if include_last_1m_ts:
             cols.append("last_1m_ts")
+        if session_anchored:
+            cols.append("bar_close_ts")
         return pd.DataFrame(columns=cols)
 
     if int(minutes) == 1 and not is_mock_scale:
         out = df_norm[["ts", "open", "high", "low", "close", "volume"]].copy()
         if include_last_1m_ts:
             out["last_1m_ts"] = out["ts"]
+        if session_anchored:
+            out["bar_close_ts"] = out["ts"] + pd.Timedelta(minutes=1)
         return out
 
     df_norm["ts_orig"] = df_norm["ts"]
@@ -221,6 +237,86 @@ def resample_timeframe(
             .dropna(subset=["open", "ts_orig"])
             .rename(columns={"ts_orig": "last_1m_ts"})
             .reset_index()
+        )
+        if session_anchored:
+            res["bar_close_ts"] = res["ts"] + pd.Timedelta(seconds=int(minutes) * 10)
+        if not include_last_1m_ts:
+            res = res.drop(columns=["last_1m_ts"])
+        return res
+
+    if session_anchored:
+        ts_s = df_norm["ts"]
+        t_s = ts_s.dt.time
+        is_day = (t_s >= datetime.time(8, 45)) & (t_s < datetime.time(13, 45))
+
+        if int(minutes) == 1440:
+            prev_is_day = is_day.shift(1, fill_value=bool(is_day.iloc[0]))
+            dates = ts_s.dt.date
+            prev_dates = dates.shift(1, fill_value=dates.iloc[0])
+            dt_diff = ts_s.diff()
+            new_td = (
+                (prev_is_day & (~is_day))
+                | (prev_is_day & is_day & (dates != prev_dates))
+                | ((~prev_is_day) & (~is_day) & dt_diff.gt(pd.Timedelta(hours=18)).fillna(False))
+            )
+            df_norm["td_id"] = new_td.cumsum()
+            res = (
+                df_norm.groupby("td_id", sort=True, as_index=False)
+                .agg(
+                    ts=("ts", "first"),
+                    open=("open", "first"),
+                    high=("high", "max"),
+                    low=("low", "min"),
+                    close=("close", "last"),
+                    volume=("volume", "sum"),
+                    last_1m_ts=("ts", "max"),
+                )
+                .drop(columns=["td_id"])
+            )
+            last_t = res["last_1m_ts"].dt.time
+            last_norm = res["last_1m_ts"].dt.normalize()
+            m_night_pm = last_t >= datetime.time(15, 0)
+            res["bar_close_ts"] = last_norm + pd.to_timedelta(
+                np.where(m_night_pm, 1, 0), unit="D"
+            ) + pd.Timedelta(hours=13, minutes=45)
+            if not include_last_1m_ts:
+                res = res.drop(columns=["last_1m_ts"])
+            return res
+
+        day_norm = ts_s.dt.normalize()
+        is_night_ev = t_s >= datetime.time(15, 0)
+        is_night_am = t_s < datetime.time(5, 0)
+
+        anchor = day_norm + pd.Timedelta(hours=8, minutes=45)
+        sess_close = day_norm + pd.Timedelta(hours=13, minutes=45)
+        anchor = anchor.where(is_day, (day_norm + pd.Timedelta(hours=15)).where(is_night_ev, day_norm - pd.Timedelta(days=1) + pd.Timedelta(hours=15)))
+        sess_close = sess_close.where(is_day, (day_norm + pd.Timedelta(days=1, hours=5)).where(is_night_ev, day_norm + pd.Timedelta(hours=5)))
+
+        other_mask = ~(is_day | is_night_ev | is_night_am)
+        if bool(other_mask.any()):
+            anchor = anchor.where(~other_mask, ts_s.dt.floor(f"{int(minutes)}min"))
+            sess_close = sess_close.where(~other_mask, day_norm + pd.Timedelta(days=1))
+
+        offset_min = ((ts_s - anchor).dt.total_seconds() // 60).astype(np.int64)
+        bin_idx = offset_min // int(minutes)
+        bin_start = anchor + pd.to_timedelta(bin_idx * int(minutes), unit="m")
+        raw_close = bin_start + pd.Timedelta(minutes=int(minutes))
+        bar_close = pd.Series(np.where(raw_close < sess_close, raw_close, sess_close), index=df_norm.index)
+
+        df_norm["_bin_ts"] = bin_start
+        df_norm["_bar_close_ts"] = pd.to_datetime(bar_close)
+        res = (
+            df_norm.groupby("_bin_ts", sort=True, as_index=False)
+            .agg(
+                open=("open", "first"),
+                high=("high", "max"),
+                low=("low", "min"),
+                close=("close", "last"),
+                volume=("volume", "sum"),
+                last_1m_ts=("ts_orig", "max"),
+                bar_close_ts=("_bar_close_ts", "first"),
+            )
+            .rename(columns={"_bin_ts": "ts"})
         )
         if not include_last_1m_ts:
             res = res.drop(columns=["last_1m_ts"])
@@ -259,7 +355,10 @@ def resample_timeframe(
 
 
 def compute_bar_close_ts(
-    ts_series: pd.Series, minutes: int, is_mock: bool = False
+    ts_series: pd.Series,
+    minutes: int,
+    is_mock: bool = False,
+    session_anchored: bool = False,
 ) -> pd.Series:
     """計算合成 K 線在真實市場無未來函數的確定收盤時刻（含日盤 13:45 與夜盤 05:00 收盤截斷）。"""
     ts = pd.to_datetime(ts_series)
@@ -268,15 +367,27 @@ def compute_bar_close_ts(
     if is_mock:
         return ts + pd.Timedelta(seconds=int(minutes) * 10)
 
+    if session_anchored and int(minutes) == 1440:
+        t = ts.dt.time
+        m_pm = t >= datetime.time(15, 0)
+        return ts.dt.normalize() + pd.to_timedelta(np.where(m_pm, 1, 0), unit="D") + pd.Timedelta(hours=13, minutes=45)
+
     raw_end = ts + pd.Timedelta(minutes=int(minutes))
     day_close = ts.dt.normalize() + pd.Timedelta(hours=13, minutes=45)
     night_close = ts.dt.normalize() + pd.Timedelta(hours=5)
 
     out = raw_end.copy()
     mask_day = (ts.dt.hour >= 8) & (ts < day_close) & (raw_end > day_close)
-    mask_night = (ts < night_close) & (raw_end > night_close)
-    out = out.mask(mask_day, day_close)
-    out = out.mask(mask_night, night_close)
+    if session_anchored:
+        mask_night_ev = (ts.dt.time >= datetime.time(15, 0)) & (raw_end > ts.dt.normalize() + pd.Timedelta(days=1, hours=5))
+        mask_night_am = (ts < night_close) & (raw_end > night_close)
+        out = out.mask(mask_day, day_close)
+        out = out.mask(mask_night_ev, ts.dt.normalize() + pd.Timedelta(days=1, hours=5))
+        out = out.mask(mask_night_am, night_close)
+    else:
+        mask_night = (ts < night_close) & (raw_end > night_close)
+        out = out.mask(mask_day, day_close)
+        out = out.mask(mask_night, night_close)
     return out
 
 

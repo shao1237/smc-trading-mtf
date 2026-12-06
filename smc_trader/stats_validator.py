@@ -77,54 +77,106 @@ class StatsValidator:
             "distribution": bootstrap_means.tolist(),
         }
 
-    def run_mcpt(self, trades: List[Dict[str, Any]], num_permutations: int = 1000) -> Dict[str, Any]:
+    def run_block_bootstrap_ci(
+        self,
+        trades: List[Dict[str, Any]],
+        block_size: int = 10,
+        num_bootstrap: int = 2000,
+    ) -> Dict[str, Any]:
+        """以區塊拔靴法 (Circular Block Bootstrap) 估計母倉位平均淨損益之 95% 信賴區間。"""
         if not trades:
             return {
-                "p_value": 1.0,
-                "real_profit": 0.0,
+                "low_ci": 0.0,
+                "high_ci": 0.0,
+                "mean_pnl": 0.0,
+                "block_size": int(block_size),
                 "passed": False,
-                "distribution": [],
             }
 
         groups = self._group_trades_by_position(trades)
-        real_profit = sum(t["pnl"] for t in trades)
+        pnls = np.array([sum(t["pnl"] for t in g) for g in groups], dtype=float)
+        n = len(pnls)
+        b = max(1, min(int(block_size), n))
 
-        gross_dollars = []
-        total_costs = []
-        for grp in groups:
-            grp_gross = sum(
-                t["gross_points"] * t.get("point_value", self.point_value) * t["qty"] for t in grp
-            )
-            grp_cost = sum(
-                2.0
-                * t.get("slippage_points_per_side", self.slippage)
-                * t.get("point_value", self.point_value)
-                * t["qty"]
-                + t.get("commission_cost", 2.0 * t.get("commission_per_side", self.commission) * t["qty"])
-                + t.get("tax_cost", 0.0)
-                for t in grp
-            )
-            gross_dollars.append(abs(grp_gross))
-            total_costs.append(grp_cost)
+        rng = np.random.default_rng(42)
+        num_blocks = int(np.ceil(n / b))
+        starts = rng.integers(0, n, size=(num_bootstrap, num_blocks))
+        idx = (starts[:, :, None] + np.arange(b)[None, None, :]) % n
+        samples = idx.reshape(num_bootstrap, num_blocks * b)[:, :n]
+        means = pnls[samples].mean(axis=1)
 
-        gross_arr = np.array(gross_dollars, dtype=float)
-        cost_arr = np.array(total_costs, dtype=float)
+        low_ci = float(np.percentile(means, 2.5))
+        high_ci = float(np.percentile(means, 97.5))
+        return {
+            "low_ci": round(low_ci, 1),
+            "high_ci": round(high_ci, 1),
+            "mean_pnl": round(float(np.mean(pnls)), 1),
+            "block_size": b,
+            "passed": bool(low_ci > 0.0),
+        }
+
+    def run_mcpt(self, trades: List[Dict[str, Any]], num_permutations: int = 1000) -> Dict[str, Any]:
+        """母倉位淨利符號置換檢定 (H0: E[Net PnL] <= 0)，含 Phipson-Smyth 有限樣本修正。"""
+        null_desc = "E[Net PnL] <= 0 (parent-position sign-flip)"
+        if not trades:
+            return {
+                "p_value": 1.0,
+                "p_value_two_sided": 1.0,
+                "p_value_gross": 1.0,
+                "t_stat_net": 0.0,
+                "real_profit": 0.0,
+                "passed": False,
+                "distribution": [],
+                "null_hypothesis": null_desc,
+            }
+
+        groups = self._group_trades_by_position(trades)
+        net_arr = np.array([sum(t["pnl"] for t in grp) for grp in groups], dtype=float)
+        gross_arr = np.array(
+            [
+                sum(
+                    t["gross_points"] * t.get("point_value", self.point_value) * t["qty"]
+                    if "gross_points" in t
+                    else t["pnl"]
+                    for t in grp
+                )
+                for grp in groups
+            ],
+            dtype=float,
+        )
+
+        real_profit = float(np.sum(net_arr))
+        real_gross = float(np.sum(gross_arr))
         n_groups = len(groups)
 
         rng = np.random.default_rng(42)
-        random_profits = np.empty(num_permutations, dtype=float)
-        for idx in range(num_permutations):
-            random_dirs = rng.choice([-1, 1], size=n_groups)
-            random_profits[idx] = np.sum(gross_arr * random_dirs - cost_arr)
+        random_dirs = rng.choice([-1, 1], size=(num_permutations, n_groups))
+        random_profits = random_dirs @ net_arr
+        random_gross = random_dirs @ gross_arr
 
-        p_value = np.sum(random_profits >= real_profit) / num_permutations
-        passed = p_value < self.default_alpha
+        p_value = (int(np.sum(random_profits >= real_profit)) + 1) / (num_permutations + 1)
+        p_value_two_sided = (int(np.sum(np.abs(random_profits) >= abs(real_profit))) + 1) / (
+            num_permutations + 1
+        )
+        p_value_gross = (int(np.sum(random_gross >= real_gross)) + 1) / (num_permutations + 1)
+
+        if n_groups >= 2:
+            std_net = float(np.std(net_arr, ddof=1))
+            t_stat_net = float(np.mean(net_arr) / (std_net / np.sqrt(n_groups))) if std_net > 0 else 0.0
+        else:
+            t_stat_net = 0.0
+
+        passed = bool(real_profit > 0.0 and p_value < self.default_alpha)
 
         return {
             "p_value": round(float(p_value), 4),
+            "p_value_two_sided": round(float(p_value_two_sided), 4),
+            "p_value_gross": round(float(p_value_gross), 4),
+            "t_stat_net": round(t_stat_net, 4),
             "real_profit": round(float(real_profit), 1),
-            "passed": bool(passed),
+            "passed": passed,
             "distribution": random_profits.tolist(),
+            "null_hypothesis": null_desc,
         }
 
     def run_bonferroni(self, p_value: float, num_tests: int = 64) -> Dict[str, Any]:

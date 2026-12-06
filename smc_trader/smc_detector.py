@@ -31,6 +31,7 @@ class SMCDetector:
         htf_buffer_max_pct: float = 0.0050,
         atr_5m_period: int = 14,
         cisd_time_filter: bool = False,
+        continuous_session_indicators: bool = False,
     ):
         self.swing_window_5m = int(swing_window_htf if swing_window_htf is not None else swing_window_5m)
         self.swing_window_1m = int(swing_window_ltf if swing_window_ltf is not None else swing_window_1m)
@@ -52,6 +53,7 @@ class SMCDetector:
         self.htf_buffer_max_pct = float(htf_buffer_max_pct)
         self.atr_5m_period = int(atr_5m_period)
         self.cisd_time_filter = bool(cisd_time_filter)
+        self.continuous_session_indicators = bool(continuous_session_indicators)
 
     def detect_swings(self, df: pd.DataFrame, window: int) -> pd.DataFrame:
         df = df.copy()
@@ -95,14 +97,18 @@ class SMCDetector:
 
     @staticmethod
     def _is_settlement_rollover(
-        ts_series: pd.Series, close_series: Optional[pd.Series] = None
+        ts_series: pd.Series,
+        close_series: Optional[pd.Series] = None,
+        timeframe_minutes: Optional[int] = None,
     ) -> pd.Series:
         if len(ts_series) == 0:
             return pd.Series(False, index=ts_series.index, dtype=bool)
         ts = pd.to_datetime(ts_series)
+        is_third_wed = (ts.dt.weekday == 2) & (ts.dt.day >= 15) & (ts.dt.day <= 21)
+        if timeframe_minutes is not None and int(timeframe_minutes) >= 1440:
+            return is_third_wed.fillna(False)
         prev_ts = ts.shift(1)
         same_day = ts.dt.date == prev_ts.dt.date
-        is_third_wed = (ts.dt.weekday == 2) & (ts.dt.day >= 15) & (ts.dt.day <= 21)
         crossed_1330 = (
             same_day
             & (prev_ts.dt.time < datetime.time(13, 30))
@@ -149,12 +155,20 @@ class SMCDetector:
             df["available_ts"] = pd.Series(dtype="datetime64[ns]")
             return df
 
-        rollover = self._is_settlement_rollover(df["ts"], df["close"])
-        sess_day = (df["ts"].dt.time >= datetime.time(8, 45)) & (
-            df["ts"].dt.time <= datetime.time(13, 45)
+        roll_ts = (
+            pd.to_datetime(df["bar_close_ts"])
+            if (eff_htf_min >= 1440 and "bar_close_ts" in df.columns)
+            else df["ts"]
         )
-        gap_thresh = pd.Timedelta(minutes=max(15, eff_htf_min * 2 + 5))
-        session_break = df["ts"].diff().gt(gap_thresh) | (sess_day != sess_day.shift(1)) | rollover
+        rollover = self._is_settlement_rollover(roll_ts, df["close"], timeframe_minutes=eff_htf_min)
+        if eff_htf_min >= 1440:
+            session_break = df["ts"].diff().gt(pd.Timedelta(days=5)) | rollover
+        else:
+            sess_day = (df["ts"].dt.time >= datetime.time(8, 45)) & (
+                df["ts"].dt.time <= datetime.time(13, 45)
+            )
+            gap_thresh = pd.Timedelta(minutes=max(15, eff_htf_min * 2 + 5))
+            session_break = df["ts"].diff().gt(gap_thresh) | (sess_day != sess_day.shift(1)) | rollover
         session_id = session_break.cumsum()
 
         prev_close = df.groupby(session_id)["close"].shift(1)
@@ -166,7 +180,14 @@ class SMCDetector:
             ],
             axis=1,
         ).max(axis=1, skipna=True)
-        atr_arr = tr.groupby(session_id).transform(
+        if self.continuous_session_indicators:
+            if eff_htf_min >= 1440:
+                atr_group_id = df["ts"].diff().gt(pd.Timedelta(days=5)).cumsum()
+            else:
+                atr_group_id = (df["ts"].diff().gt(pd.Timedelta(days=5)) | rollover).cumsum()
+        else:
+            atr_group_id = session_id
+        atr_arr = tr.groupby(atr_group_id).transform(
             lambda x: x.rolling(window=self.atr_5m_period, min_periods=1).mean()
         ).values
         df["atr_5m"] = atr_arr
@@ -184,7 +205,11 @@ class SMCDetector:
         closes = df["close"].values
         is_sh_arr = df["is_swing_high"].values
         is_sl_arr = df["is_swing_low"].values
-        roll_arr = rollover.values
+        roll_arr = (
+            np.zeros(len(df), dtype=bool)
+            if eff_htf_min >= 1440
+            else rollover.values
+        )
 
         n = len(df)
         confirmed_sh_arr = np.full(n, np.nan)
@@ -280,7 +305,10 @@ class SMCDetector:
         df["trend_5m"] = trend_arr
 
         is_mock = self._is_mock_accelerated(df["ts"])
-        df["available_ts"] = compute_bar_close_ts(df["ts"], eff_htf_min, is_mock=is_mock)
+        if "bar_close_ts" in df.columns and not is_mock:
+            df["available_ts"] = pd.to_datetime(df["bar_close_ts"])
+        else:
+            df["available_ts"] = compute_bar_close_ts(df["ts"], eff_htf_min, is_mock=is_mock)
 
         return df
 
@@ -307,7 +335,10 @@ class SMCDetector:
             return df_l
 
         is_mock = self._is_mock_accelerated(df_l["ts"])
-        df_l["decision_ts"] = compute_bar_close_ts(df_l["ts"], eff_ltf_min, is_mock=is_mock)
+        if "bar_close_ts" in df_l.columns and not is_mock:
+            df_l["decision_ts"] = pd.to_datetime(df_l["bar_close_ts"])
+        else:
+            df_l["decision_ts"] = compute_bar_close_ts(df_l["ts"], eff_ltf_min, is_mock=is_mock)
 
         for col in ["trend_5m", "confirmed_swing_high", "confirmed_swing_low", "active_break_level", "atr_htf"]:
             if col in df_l.columns:
@@ -346,7 +377,7 @@ class SMCDetector:
             "Day",
             "Night",
         )
-        rollover_l = self._is_settlement_rollover(df_l["ts"], df_l["close"])
+        rollover_l = self._is_settlement_rollover(df_l["ts"], df_l["close"], timeframe_minutes=eff_ltf_min)
         ltf_gap = pd.Timedelta(minutes=max(15, eff_ltf_min * 2 + 5))
         session_break = (
             df_l["ts"].diff().gt(ltf_gap)
@@ -354,8 +385,13 @@ class SMCDetector:
             | rollover_l
         )
         session_id_l = session_break.cumsum()
+        ind_group_l = (
+            (df_l["ts"].diff().gt(pd.Timedelta(days=5)) | rollover_l).cumsum()
+            if self.continuous_session_indicators
+            else session_id_l
+        )
 
-        df_l["vol_ma"] = df_l.groupby(session_id_l)["volume"].transform(
+        df_l["vol_ma"] = df_l.groupby(ind_group_l)["volume"].transform(
             lambda x: x.rolling(window=self.volume_ma_period, min_periods=1).mean()
         )
         df_l["is_vol_spike"] = df_l["volume"] >= (df_l["vol_ma"] * self.volume_mult)
@@ -370,10 +406,10 @@ class SMCDetector:
             axis=1,
         ).max(axis=1)
 
-        df_l["atr"] = df_l.groupby(session_id_l)["tr"].transform(
+        df_l["atr"] = df_l.groupby(ind_group_l)["tr"].transform(
             lambda x: x.rolling(window=self.atr_period, min_periods=self.atr_period).mean()
         )
-        df_l["atr_ma"] = df_l.groupby(session_id_l)["atr"].transform(
+        df_l["atr_ma"] = df_l.groupby(ind_group_l)["atr"].transform(
             lambda x: x.rolling(window=self.atr_ma_period, min_periods=1).mean()
         )
 

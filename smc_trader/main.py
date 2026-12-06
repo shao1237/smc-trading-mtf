@@ -314,7 +314,12 @@ def main():
     print(f"最大回撤 : {metrics['max_drawdown_pct']}%")
     if val_metrics:
         print("-" * 70)
-        print(f"MCPT p-value       : {val_metrics['mcpt']['p_value']} (通過: {val_metrics['mcpt']['passed']})")
+        print(
+            f"MCPT p-value (Net) : {val_metrics['mcpt']['p_value']} "
+            f"(通過: {val_metrics['mcpt']['passed']}) | "
+            f"t_net={val_metrics['mcpt'].get('t_stat_net', 0.0):.2f} | "
+            f"gross_only_p={val_metrics['mcpt'].get('p_value_gross', 'N/A')}"
+        )
         print(
             f"Bonferroni 校正    : {val_metrics['bonferroni']['adjusted_alpha']} "
             f"(N={val_metrics['bonferroni']['num_tests']}, 通過: {val_metrics['bonferroni']['passed']})"
